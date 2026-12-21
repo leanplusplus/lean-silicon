@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Link lean-silicon emitted ARM64 Mach-O .o files directly against the real host Lean 4
+# runtime (`libleanshared.dylib`) and execute natively on Apple Silicon.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$ROOT/build/macos-arm64"
+mkdir -p "$OUT"
+
+LEAN_SYSROOT="$(cd "$ROOT" && lake env lean --print-prefix)"
+LEAN_LIB="$LEAN_SYSROOT/lib/lean"
+[[ -f "$LEAN_LIB/libleanshared.dylib" ]] || {
+  echo "run-macos-arm64-test.sh: libleanshared.dylib not found in $LEAN_LIB" >&2
+  exit 2
+}
+
+cc -O2 -Wall -Wextra -Werror \
+  "$ROOT/test-macos/main.c" \
+  "$ROOT/build/lean_silicon_demo_arm64.o" \
+  "$ROOT/build/lean_silicon_boxed_arm64.o" \
+  "$ROOT/build/lean_silicon_float_arm64.o" \
+  -L"$LEAN_LIB" -lleanshared -Wl,-rpath,"$LEAN_LIB" \
+  -o "$OUT/silicon-macos-test"
+
+"$OUT/silicon-macos-test"

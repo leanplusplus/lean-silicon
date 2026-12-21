@@ -1,0 +1,1082 @@
+/-
+  Copyright (c) 2026 Alex Newman. All rights reserved.
+  SPDX-License-Identifier: AGPL-3.0-or-later
+-/
+import Lean
+import LeanSilicon.LowIR.AST
+import LeanSilicon.LowIR.Check
+import LeanSilicon.Target.X86.ABI
+import LeanSilicon.Target.X86.Lower
+import LeanSilicon.Target.X86.Emit
+import LeanSilicon.Target.ARM64.ABI
+import LeanSilicon.Target.ARM64.Lower
+import LeanSilicon.Target.ARM64.Emit
+import LeanSilicon.Object.ELF64
+import LeanSilicon.Object.MachO64
+import LeanSilicon.Frontend.ImpureBridge
+import LeanSilicon.Frontend.MiniLower
+import LeanSilicon.Runtime.MiniRt
+import LeanSilicon.Verify.X86Sim
+import LeanSilicon.Verify.BoxedSim
+import LeanSilicon.Verify.Arm64Sim
+import LeanSilicon.Verify.CtEq4Proof
+import LeanSilicon.Verify.Arm64CtEq4Proof
+import LeanSilicon.Test.SecretFixtures
+import LeanSilicon.Test.BoxedFixtures
+import LeanSilicon.Test.FloatFixtures
+
+namespace LeanSilicon.Test.Main
+
+open Lean
+open LeanSilicon.LowIR
+open LeanSilicon.Target.X86_64
+open LeanSilicon.Target.ARM64
+open LeanSilicon.Object.ELF64
+open LeanSilicon.Object.MachO64
+open LeanSilicon.Frontend.ImpureBridge
+open LeanSilicon.Frontend.MiniLower
+open LeanSilicon.Runtime.MiniRt
+open LeanSilicon.Verify.X86Sim
+open LeanSilicon.Verify.BoxedSim
+open LeanSilicon.Verify.Arm64Sim
+open LeanSilicon.Test.Fixtures
+open LeanSilicon.Test.BoxedFixtures
+open LeanSilicon.Test.FloatFixtures
+
+private def runCore (env : Environment) (x : CoreM α) : IO α := do
+  let ctx : Core.Context := {
+    fileName := "<lean-silicon>"
+    fileMap := FileMap.ofString ""
+  }
+  let state : Core.State := { env }
+  match ← (x.run ctx state).toIO' with
+  | .ok (a, _) => return a
+  | .error e =>
+    let msg ← e.toMessageData.toString
+    throw <| IO.userError s!"CoreM error: {msg}"
+
+private def assertEq (label : String) (got expected : UInt64) : IO Unit := do
+  if got != expected then
+    throw <| IO.userError s!"MISMATCH in {label}: got 0x{String.ofList (Nat.toDigits 16 got.toNat)}, expected 0x{String.ofList (Nat.toDigits 16 expected.toNat)}"
+
+private def checkSecretRegsZeroed (label : String) (regs : _root_.X86.Regs) : IO Unit := do
+  for r in LeanSilicon.Target.X86_64.secretClobberRegs do
+    let v := regs.gpr.get r
+    if v != 0#64 then
+      throw <| IO.userError s!"SECRET REG LEAK in {label}: clobber register not zeroed (val={v})"
+
+private def ctMemEqualLowIRFunc : LowIR.Func := {
+  name := "silicon_ct_mem_eq"
+  symbol := "silicon_ct_mem_eq"
+  exported := true
+  params := #[0, 1, 2]
+  stackSlots := #[]
+  secret := true
+  noAlloc := true
+  blocks := #[
+    { id := 0, params := #[]
+      instrs := #[.const 3 0, .const 4 0]
+      term := .jmp 1 #[3, 4] },
+    { id := 1, params := #[5, 6]
+      instrs := #[.bin 7 .ult 5 2]
+      term := .br 7 2 #[] 3 #[] true },
+    { id := 2, params := #[]
+      instrs := #[
+        .bin 8 .add 0 5,
+        .load 9 .w8 8 0,
+        .bin 10 .add 1 5,
+        .load 11 .w8 10 0,
+        .bin 12 .xor 9 11,
+        .bin 13 .or 6 12,
+        .ctBarrier 14 13,
+        .const 15 1,
+        .bin 16 .add 5 15
+      ]
+      term := .jmp 1 #[16, 14] },
+    { id := 3, params := #[]
+      instrs := #[.const 17 0, .bin 18 .eq 6 17]
+      term := .ret (some 18) }
+  ]
+}
+
+private def secretStackWipeFunc : LowIR.Func := {
+  name := "silicon_secret_stack_wipe"
+  symbol := "silicon_secret_stack_wipe"
+  exported := true
+  params := #[0, 1, 2, 3]
+  stackSlots := #[{ id := 0, sizeBytes := 32, align := 8, secret := true }]
+  secret := true
+  noAlloc := true
+  blocks := #[{
+    id := 0
+    params := #[]
+    instrs := #[
+      .stackAddr 4 0,
+      .store .w64 4 0 0,
+      .store .w64 4 8 1,
+      .store .w64 4 16 2,
+      .store .w64 4 24 3,
+      .load 5 .w64 4 0,
+      .load 6 .w64 4 8,
+      .load 7 .w64 4 16,
+      .load 8 .w64 4 24,
+      .bin 9 .xor 5 6,
+      .bin 10 .xor 7 8,
+      .bin 11 .xor 9 10,
+      .ctBarrier 12 11,
+      .memZero 4 32
+    ]
+    term := .ret (some 12)
+  }]
+}
+
+private def compileCheckedEnvDecl (env : Environment) (dn : Name) : IO EmittedFunc := do
+  let fn ← runCore env do
+    match ← compileEnvDeclToLowIR dn with
+    | .ok f => return f
+    | .error e => throwError "ImpureBridge failed on {dn}: {e}"
+  if dn == ``LeanSilicon.Test.Fixtures.ctEq4 then
+    if reprStr fn != reprStr LeanSilicon.Verify.CtEq4Proof.ctEq4LowIR then
+      throw <| IO.userError "DRIFT: live ImpureBridge LowIR for ctEq4 diverged from CtEq4Proof.ctEq4LowIR!"
+    match compileFunc LeanSilicon.Verify.CtEq4Proof.ctEq4LowIR with
+    | .error e => throw <| IO.userError s!"CtEq4Proof.ctEq4LowIR compile failed: {e}"
+    | .ok provedEf =>
+      let liveEf ← match compileFunc fn with
+        | .ok e => pure e
+        | .error e => throw <| IO.userError s!"compileFunc failed on {dn}: {e}"
+      if liveEf.code != provedEf.code then
+        throw <| IO.userError "DRIFT: live ctEq4 emitted bytes diverged from CtEq4Proof!"
+    IO.println "  [PROOF-LOCK] live ImpureBridge ctEq4 LowIR & 222-byte .text == CtEq4Proof.ctEq4_compiled_bytes_correct"
+  let errs := checkFunc fn
+  if !errs.isEmpty then
+    throw <| IO.userError s!"LowIR.Check failed on {dn}: {errs.map toString}"
+  let ef ← match compileFunc fn with
+    | .ok e => pure e
+    | .error e => throw <| IO.userError s!"compileFunc failed on {dn}: {e}"
+  let nInsns ← match checkEncodeRoundTrip ef with
+    | .ok n => pure n
+    | .error e => throw <| IO.userError e
+  IO.println s!"  [LCNF->X86] {dn} ({ef.symbol}): {nInsns} insns, {ef.code.size} bytes, secret={ef.secret} -> X86.encodeDecodes OK"
+  return ef
+
+private def simCtEq4 (ef : EmittedFunc) : IO Unit := do
+  let cases : Array (Array UInt64) := #[
+    #[0, 0, 0, 0, 0, 0, 0, 0],
+    #[1, 2, 3, 4, 1, 2, 3, 4],
+    #[0xdeadbeefcafebabe, 0x0123456789abcdef, 0xffffffffffffffff, 42,
+      0xdeadbeefcafebabe, 0x0123456789abcdef, 0xffffffffffffffff, 42],
+    #[1, 2, 3, 4, 1, 2, 3, 5],
+    #[1, 2, 3, 4, 1, 2, 9, 4],
+    #[0, 2, 3, 4, 1, 2, 3, 4],
+    #[0xffffffffffffffff, 0, 0, 0, 0x7fffffffffffffff, 0, 0, 0]
+  ]
+  for args in cases do
+    let expected := ctEq4 args[0]! args[1]! args[2]! args[3]! args[4]! args[5]! args[6]! args[7]!
+    let (got, regs, _, _) ← match runFuncOnX86 ef args with
+      | .ok r => pure r | .error e => throw <| IO.userError e
+    assertEq "ctEq4" got expected
+    checkSecretRegsZeroed "ctEq4" regs
+  IO.println s!"  [RATTLE-SIM] ctEq4 (8 args incl. 2 SysV stack args): {cases.size}/{cases.size} PASS + caller-saved regs zeroed"
+
+private def simSelectBit (ef : EmittedFunc) : IO Unit := do
+  let cases : Array (UInt64 × UInt64 × UInt64) := #[
+    (0, 0x1111, 0x2222),
+    (1, 0x1111, 0x2222),
+    (7, 0xdeadbeefcafebabe, 0x0123456789abcdef),
+    (0, 0, 0xffffffffffffffff)
+  ]
+  for (b, x, y) in cases do
+    let (got, regs, _, _) ← match runFuncOnX86 ef #[b, x, y] with
+      | .ok r => pure r | .error e => throw <| IO.userError e
+    assertEq "selectBit" got (selectBit b x y)
+    checkSecretRegsZeroed "selectBit" regs
+  IO.println "  [RATTLE-SIM] selectBit: 4/4 PASS + caller-saved regs zeroed"
+
+private def simSelectMask (ef : EmittedFunc) : IO Unit := do
+  let cases : Array (UInt64 × UInt64 × UInt64) := #[
+    (0, 0xaaaabbbbccccdddd, 0x1234567890abcdef),
+    (0xffffffffffffffff, 0xaaaabbbbccccdddd, 0x1234567890abcdef)
+  ]
+  for (m, x, y) in cases do
+    let (got, regs, _, _) ← match runFuncOnX86 ef #[m, x, y] with
+      | .ok r => pure r | .error e => throw <| IO.userError e
+    assertEq "selectMask" got (selectMask m x y)
+    checkSecretRegsZeroed "selectMask" regs
+  IO.println "  [RATTLE-SIM] selectMask: 2/2 PASS + caller-saved regs zeroed"
+
+private def simCarryOf (ef : EmittedFunc) : IO Unit := do
+  let cases : Array (UInt64 × UInt64) := #[
+    (0, 0), (0xffffffffffffffff, 1),
+    (0x8000000000000000, 0x8000000000000000),
+    (0x123456789abcdef0, 0xfedcba9876543210)
+  ]
+  for (a, b) in cases do
+    let s := a + b
+    let (got, regs, _, _) ← match runFuncOnX86 ef #[a, b, s] with
+      | .ok r => pure r | .error e => throw <| IO.userError e
+    assertEq "carryOf" got (carryOf a b s)
+    checkSecretRegsZeroed "carryOf" regs
+  IO.println "  [RATTLE-SIM] carryOf: 4/4 PASS + caller-saved regs zeroed"
+
+private def simMix64 (ef : EmittedFunc) : IO Unit := do
+  let cases : Array (UInt64 × UInt64 × UInt64) := #[
+    (0, 0, 0), (1, 2, 3), (0xdeadbeef, 0xcafebabe, 0x1337),
+    (0xffffffffffffffff, 0x8000000000000001, 42)
+  ]
+  for (a, b, c) in cases do
+    let (got, _, _, _) ← match runFuncOnX86 ef #[a, b, c] with
+      | .ok r => pure r | .error e => throw <| IO.userError e
+    assertEq "mix64" got (mix64 a b c)
+  IO.println "  [RATTLE-SIM] mix64: 4/4 PASS"
+
+private def testStackWipe : IO EmittedFunc := do
+  let wipeErrs := checkFunc secretStackWipeFunc
+  if !wipeErrs.isEmpty then throw <| IO.userError s!"wipe check failed: {wipeErrs.map toString}"
+  let wipeEf ← match compileFunc secretStackWipeFunc with
+    | .ok e => pure e | .error e => throw <| IO.userError e
+  let _ ← match checkEncodeRoundTrip wipeEf with | .ok n => pure n | .error e => throw <| IO.userError e
+  IO.println s!"  [LOWIR->X86] {wipeEf.name}: {wipeEf.insns.size} insns, {wipeEf.code.size} bytes, secret=true -> X86.encodeDecodes OK"
+  let (gotWipe1, wipeRegs1, wipeMem1, _) ← match runFuncOnX86 wipeEf #[0x1111222233334444, 0x5555666677778888, 0x9999aaaabbbbcccc, 0xddddeeeeffff0001] with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "secretStackWipe(S1)" gotWipe1 (0x1111222233334444 ^^^ 0x5555666677778888 ^^^ 0x9999aaaabbbbcccc ^^^ 0xddddeeeeffff0001)
+  checkSecretRegsZeroed "secretStackWipe(S1)" wipeRegs1
+  let (gotWipe2, wipeRegs2, wipeMem2, _) ← match runFuncOnX86 wipeEf #[0xfedcba9876543210, 0x0123456789abcdef, 0xa5a5a5a55a5a5a5a, 0x3c3c3c3cc3c3c3c3] with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "secretStackWipe(S2)" gotWipe2 (0xfedcba9876543210 ^^^ 0x0123456789abcdef ^^^ 0xa5a5a5a55a5a5a5a ^^^ 0x3c3c3c3cc3c3c3c3)
+  checkSecretRegsZeroed "secretStackWipe(S2)" wipeRegs2
+  let rspRet := wipeRegs1.gpr.get .rsp
+  -- Full stack non-interference: every byte below rspRet must be byte-for-byte identical across S1 vs S2
+  for off in [8:512] do
+    let a := rspRet - BitVec.ofNat 64 off
+    let b1 := wipeMem1 a
+    let b2 := wipeMem2 a
+    if b1 != b2 then
+      throw <| IO.userError s!"SECRET STACK RESIDUE LEAK in secretStackWipe at [rsp-{off}]: S1={b1}, S2={b2}"
+  -- Also verify the local secret buffer region below saved rbp/callee-saved slots is explicitly all-zero
+  for off in [40:128] do
+    let b := wipeMem1 (rspRet - BitVec.ofNat 64 off)
+    if b != 0#8 then
+      throw <| IO.userError s!"NON-ZERO LOCAL FRAME BYTE in secretStackWipe at [rsp-{off}]: byte={b}"
+  IO.println "  [RATTLE-SIM] secretStackWipe: PASS + 0 secret stack residue (non-interference + all-zero local frame) + caller-saved regs zeroed"
+  return wipeEf
+
+private def simIterMix (ef : EmittedFunc) : IO Unit := do
+  let cases : Array (UInt64 × UInt64) := #[
+    (0xcbf29ce484222325, 0),
+    (0xcbf29ce484222325, 1),
+    (0xcbf29ce484222325, 8),
+    (0x123456789abcdef0, 16)
+  ]
+  for (acc, n) in cases do
+    let (got, _, _, _) ← match runFuncOnX86 ef #[acc, n] with
+      | .ok r => pure r | .error e => throw <| IO.userError e
+    assertEq "iterMix" got (iterMix acc n)
+  IO.println s!"  [RATTLE-SIM] iterMix (Lean LCNF loop): {cases.size}/{cases.size} PASS"
+
+private def testCtMemEq : IO EmittedFunc := do
+  let errs := checkFunc ctMemEqualLowIRFunc
+  if !errs.isEmpty then throw <| IO.userError s!"ctMemEq check failed: {errs.map toString}"
+  let ctMemEqEf ← match compileFunc ctMemEqualLowIRFunc with
+    | .ok e => pure e | .error e => throw <| IO.userError e
+  let _ ← match checkEncodeRoundTrip ctMemEqEf with | .ok n => pure n | .error e => throw <| IO.userError e
+  IO.println s!"  [LOWIR->X86] {ctMemEqEf.name}: {ctMemEqEf.insns.size} insns, {ctMemEqEf.code.size} bytes, secret=true -> X86.encodeDecodes OK"
+  let bufA : BitVec 64 := 0x500000#64
+  let bufB : BitVec 64 := 0x501000#64
+  let data1 := ByteArray.mk #[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+  let data2 := ByteArray.mk #[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,99]
+  let memEq := writeBytesAt (writeBytesAt (fun _ => 0#8) bufA data1) bufB data1
+  let (rEq, regsEq, _, stepsEq) ← match runFuncOnX86 ctMemEqEf #[bufA.toNat.toUInt64, bufB.toNat.toUInt64, 16] memEq with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "ct_mem_eq (equal)" rEq 1
+  checkSecretRegsZeroed "ct_mem_eq" regsEq
+  let memNe := writeBytesAt (writeBytesAt (fun _ => 0#8) bufA data1) bufB data2
+  let (rNe, regsNe, _, stepsNe) ← match runFuncOnX86 ctMemEqEf #[bufA.toNat.toUInt64, bufB.toNat.toUInt64, 16] memNe with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "ct_mem_eq (unequal)" rNe 0
+  checkSecretRegsZeroed "ct_mem_eq" regsNe
+  if stepsEq != stepsNe then
+    throw <| IO.userError s!"TIMING LEAK in ct_mem_eq: equal={stepsEq} steps, unequal={stepsNe} steps"
+  IO.println s!"  [RATTLE-SIM] silicon_ct_mem_eq: PASS (equal={stepsEq} steps, unequal={stepsNe} steps — exact constant step count!)"
+  return ctMemEqEf
+
+private def testLeakyGate (env : Environment) : IO EmittedFunc := do
+  let leakyFn ← runCore env do
+    match ← compileEnvDeclToLowIR ``LeanSilicon.Test.Fixtures.leakyBranch with
+    | .ok f => return f
+    | .error e => throwError "ImpureBridge failed on leakyBranch: {e}"
+  let leakyErrs := checkFunc { leakyFn with secret := true }
+  if leakyErrs.isEmpty then
+    throw <| IO.userError "FAIL: LowIR.Check failed to reject secret-dependent branch in leakyBranch!"
+  IO.println s!"  [CT-GATE]   leakyBranch marked secret -> REJECTED cleanly ({leakyErrs[0]!})"
+  match compileFunc leakyFn with
+  | .ok e => return e
+  | .error e => throw <| IO.userError e
+
+private def testBoxedModule (boxedEnv : Environment) : IO Unit := do
+  IO.println "=== lean-silicon Phase 2: General Boxed Lean 4 Suite ==="
+  let lowMod ← runCore boxedEnv do
+    match ← compileModuleToLowIR `LeanSilicon.Test.BoxedFixtures #[] with
+    | .ok m => return m
+    | .error e => throwError "compileModuleToLowIR failed: {e}"
+  let modErrs := checkModule lowMod
+  if !modErrs.isEmpty then
+    throw <| IO.userError s!"LowIR.Check failed on BoxedFixtures: {modErrs.map toString}"
+  let mut emitted : Array EmittedFunc := #[]
+  for fn in lowMod.funcs do
+    let ef ← match compileFunc fn with
+      | .ok e => pure e
+      | .error e => throw <| IO.userError s!"compileFunc failed on {fn.name}: {e}"
+    let _ ← match checkEncodeRoundTrip ef with
+      | .ok n => pure n
+      | .error e => throw <| IO.userError s!"round-trip failed on {fn.name}: {e}"
+    emitted := emitted.push ef
+  let boxedObj := emitObject lowMod.globals emitted
+  IO.FS.writeBinFile "build/lean_silicon_boxed.o" boxedObj
+  IO.println s!"  [MOD->ELF64] LeanSilicon.Test.BoxedFixtures: {emitted.size} funcs, {lowMod.globals.size} globals -> build/lean_silicon_boxed.o ({boxedObj.size} bytes, all X86.encodeDecodes OK)"
+
+  let se0 ← match linkForSim lowMod.globals emitted with
+    | .ok s => pure s
+    | .error e => throw <| IO.userError s!"linkForSim failed: {e}"
+  let initSym := LeanSilicon.Frontend.LeanCompat.moduleInitFnName boxedEnv `LeanSilicon.Test.BoxedFixtures
+  let (initRes, se1, initSteps) ← match callSymOnX86 se0 initSym #[1] with
+    | .ok r => pure r
+    | .error e => throw <| IO.userError s!"BoxedSim init failed: {e}"
+  -- Release the returned IO.Result.ok(Unit) object
+  let seInit := LeanSilicon.Verify.BoxedSim.simDecObj se1 initRes
+  if seInit.liveAllocs != 0 then
+    throw <| IO.userError s!"MEMORY LEAK after {initSym}: liveAllocs={seInit.liveAllocs}"
+  IO.println s!"  [BOXED-SIM]  {initSym}(1): OK ({initSteps} steps, liveAllocs=0)"
+
+  let symOf (dn : Name) : String := LeanSilicon.Frontend.LeanCompat.symbolNameOf boxedEnv dn
+  let mut se := seInit
+  let mut totalSteps : Nat := initSteps
+
+  let runCase (label : String) (dn : Name) (args : Array UInt64) (expected : UInt64)
+      (curSe : SimEnv) (maxSteps : Nat := 200000) : IO (SimEnv × Nat) := do
+    let sym := symOf dn
+    let (got, se', st) ← match callSymOnX86 curSe sym args maxSteps with
+      | .ok r => pure r
+      | .error e => throw <| IO.userError s!"BoxedSim failed on {label} ({sym}): {e}"
+    assertEq label got expected
+    if se'.liveAllocs != 0 then
+      throw <| IO.userError s!"MEMORY LEAK after {label}: liveAllocs={se'.liveAllocs} (allocs={se'.totalAllocs}, frees={se'.totalFrees})"
+    return (se', st)
+
+  -- 1. List + FBIP reset/reuse
+  for n in #[0, 1, 10, 25] do
+    let (se', st) ← runCase s!"testListFbip({n})" ``LeanSilicon.Test.BoxedFixtures.testListFbip #[n] (testListFbip n) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testListFbip (List build + FBIP reverse + sum): 4/4 PASS, liveAllocs=0"
+
+  -- 2. Recursive BST IntTree ADT
+  for n in #[0, 1, 7, 15] do
+    let (se', st) ← runCase s!"testTree({n})" ``LeanSilicon.Test.BoxedFixtures.testTree #[n] (testTree n) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testTree (recursive IntTree BST + FBIP + sum): 4/4 PASS, liveAllocs=0"
+
+  -- 3. Higher-order closures (pap, lean_apply_1/2, lambdas)
+  for n in #[0, 5, 10] do
+    let (se', st) ← runCase s!"testClosures({n})" ``LeanSilicon.Test.BoxedFixtures.testClosures #[n] (testClosures n) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testClosures (pap + lean_apply_1/2 + listMap + foldl1): 3/3 PASS, liveAllocs=0"
+
+  -- 4. Heap-boxed UInt64 + Option (UInt64 × UInt64)
+  for (a, b) in #[(100, 0), (12345, 67), (0xffffffffffffffff, 1000)] do
+    let (se', st) ← runCase s!"testBoxedOption({a},{b})" ``LeanSilicon.Test.BoxedFixtures.testBoxedOption #[a, b] (testBoxedOption a b) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testBoxedOption (heap-boxed UInt64 + Option Prod): 3/3 PASS, liveAllocs=0"
+
+  -- 5. Nat arithmetic & recursion
+  for (a, b) in #[(100, 7), (42, 42), (5, 12)] do
+    let (se', st) ← runCase s!"testNatOps({a},{b})" ``LeanSilicon.Test.BoxedFixtures.testNatOps #[a, b] (testNatOps a b) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testNatOps (fibNat + factNat + div/mod/cmp/bitwise): 3/3 PASS, liveAllocs=0"
+
+  -- 6. Dynamic Array (push, growth, uget, shared COW set)
+  for n in #[0, 1, 8, 12] do
+    let (se', st) ← runCase s!"testArrayOps({n})" ``LeanSilicon.Test.BoxedFixtures.testArrayOps #[n] (testArrayOps n) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testArrayOps (Array push + growth + uget + shared COW set): 4/4 PASS, liveAllocs=0"
+
+  -- 7. String (SimpleGroundExpr literals, append, eq, push, length, utf8ByteSize)
+  for flag in #[0, 1] do
+    let (se', st) ← runCase s!"testStringOps({flag})" ``LeanSilicon.Test.BoxedFixtures.testStringOps #[flag] (testStringOps flag) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testStringOps (SimpleGroundExpr String + append/eq/push/len): 2/2 PASS, liveAllocs=0"
+
+  -- 8. ByteArray (empty, push, growth, size, uget)
+  for n in #[0, 12, 32] do
+    let (se', st) ← runCase s!"testByteArray({n})" ``LeanSilicon.Test.BoxedFixtures.testByteArray #[n] (testByteArray n) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  testByteArray (ByteArray push + growth + uget): 3/3 PASS, liveAllocs=0"
+
+  -- 9. Persistent globals + IO monad (void RealWorld stripping)
+  for x in #[0, 100] do
+    let (se', st) ← runCase s!"testGlobalsFn({x})" ``LeanSilicon.Test.BoxedFixtures.testGlobalsFn #[x] (testGlobalsFn x) se
+    se := se'; totalSteps := totalSteps + st
+  let ioSym := symOf ``LeanSilicon.Test.BoxedFixtures.ioCompute
+  let tagged10 : UInt64 := ((10 : UInt64) <<< 1) ||| 1
+  let (ioRes, seIo1, stIo) ← match callSymOnX86 se ioSym #[tagged10] 200000 with
+    | .ok r => pure r
+    | .error e => throw <| IO.userError s!"BoxedSim failed on ioCompute(10): {e}"
+  let ioTag := (seIo1.mem.getD (ioRes + 7) 0).toNat
+  let ioValTagged := LeanSilicon.Verify.BoxedSim.fmReadU64LE seIo1.mem (ioRes + 8)
+  let expectedIoNat := fibNat 10 + listSum smallList
+  let expectedIoTagged : UInt64 := (UInt64.ofNat expectedIoNat <<< 1) ||| 1
+  assertEq "ioCompute(10).tag" (UInt64.ofNat ioTag) 0
+  assertEq "ioCompute(10).val" ioValTagged expectedIoTagged
+  let seIo2 := LeanSilicon.Verify.BoxedSim.simDecObj seIo1 ioRes
+  if seIo2.liveAllocs != 0 then
+    throw <| IO.userError s!"MEMORY LEAK after ioCompute(10): liveAllocs={seIo2.liveAllocs}"
+  se := seIo2; totalSteps := totalSteps + stIo
+  IO.println s!"  [BOXED-SIM]  testGlobalsFn & ioCompute (persistent globals + IO monad): 3/3 PASS, liveAllocs=0"
+  IO.println s!"  [BOXED-SIM]  TOTAL: {totalSteps} formal X86 steps, {se.totalAllocs} heap allocs, {se.totalFrees} frees, liveAllocs={se.liveAllocs}"
+
+private def checkArmSecretRegsZeroed (label : String) (regs : Array UInt64) : IO Unit := do
+  -- x1..x17 MUST be zeroed; x18 is Apple/Android platform reg (checked preserved by Arm64Sim)
+  for i in [1 : 18] do
+    if regs[i]! != 0 then
+      throw <| IO.userError s!"ARM64 SECRET REG LEAK in {label}: x{i} = 0x{String.ofList (Nat.toDigits 16 regs[i]!.toNat)}"
+
+private def unwrapArm (res : Except String α) : IO α :=
+  match res with
+  | .ok a => pure a
+  | .error e => throw <| IO.userError e
+
+private def testArm64SecretWipeAndCt (seSec : ArmSimEnv) : IO Unit := do
+  let wArgs1 : Array UInt64 := #[0x1111222233334444, 0x5555666677778888, 0x9999aaaabbbbcccc, 0xddddeeeeffff0001]
+  let wArgs2 : Array UInt64 := #[0xfedcba9876543210, 0x0123456789abcdef, 0xa5a5a5a55a5a5a5a, 0x3c3c3c3cc3c3c3c3]
+  let (gw1, rw1, seW1, _) ← unwrapArm (callSymOnArm64 seSec "silicon_secret_stack_wipe" wArgs1)
+  assertEq "arm64 secretStackWipe(S1)" gw1 (wArgs1[0]! ^^^ wArgs1[1]! ^^^ wArgs1[2]! ^^^ wArgs1[3]!)
+  checkArmSecretRegsZeroed "arm64 secretStackWipe(S1)" rw1
+  let (gw2, rw2, seW2, _) ← unwrapArm (callSymOnArm64 seSec "silicon_secret_stack_wipe" wArgs2)
+  assertEq "arm64 secretStackWipe(S2)" gw2 (wArgs2[0]! ^^^ wArgs2[1]! ^^^ wArgs2[2]! ^^^ wArgs2[3]!)
+  checkArmSecretRegsZeroed "arm64 secretStackWipe(S2)" rw2
+  let spBase : UInt64 := 0x7FFF0000
+  for off in [1:256] do
+    let a := spBase - UInt64.ofNat off
+    if seW1.mem.getD a 0 != seW2.mem.getD a 0 then
+      throw <| IO.userError s!"ARM64 SECRET STACK RESIDUE LEAK at [sp-{off}]"
+
+  let bufA : UInt64 := 0x500000
+  let bufB : UInt64 := 0x501000
+  let d1 := ByteArray.mk #[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+  let d2 := ByteArray.mk #[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,99]
+  let seEq := { seSec with mem := LeanSilicon.Verify.Arm64Sim.fmWriteBytes (LeanSilicon.Verify.Arm64Sim.fmWriteBytes seSec.mem bufA d1) bufB d1 }
+  let (rEq, regsEq, _, stEq) ← unwrapArm (callSymOnArm64 seEq "silicon_ct_mem_eq" #[bufA, bufB, 16])
+  assertEq "arm64 ct_mem_eq(eq)" rEq 1
+  checkArmSecretRegsZeroed "arm64 ct_mem_eq" regsEq
+  let seNe := { seSec with mem := LeanSilicon.Verify.Arm64Sim.fmWriteBytes (LeanSilicon.Verify.Arm64Sim.fmWriteBytes seSec.mem bufA d1) bufB d2 }
+  let (rNe, regsNe, _, stNe) ← unwrapArm (callSymOnArm64 seNe "silicon_ct_mem_eq" #[bufA, bufB, 16])
+  assertEq "arm64 ct_mem_eq(ne)" rNe 0
+  checkArmSecretRegsZeroed "arm64 ct_mem_eq" regsNe
+  if stEq != stNe then
+    throw <| IO.userError s!"ARM64 TIMING LEAK in ct_mem_eq: eq={stEq}, ne={stNe}"
+  IO.println s!"  [DEEPMIND-ARM64] secret kernels (ctEq4, selectBit, iterMix, stackWipe, ct_mem_eq={stEq} steps): PASS + x1..x17 zeroed + x18 preserved + 0 stack residue"
+
+private def testArm64Secret (env : Environment) : IO Unit := do
+  IO.println "=== lean-silicon Phase 2b: Native ARM64 Suite (DeepMind arm64-semantics) ==="
+  let decls : Array Name := #[
+    ``LeanSilicon.Test.Fixtures.ctEq4,
+    ``LeanSilicon.Test.Fixtures.selectBit,
+    ``LeanSilicon.Test.Fixtures.selectMask,
+    ``LeanSilicon.Test.Fixtures.carryOf,
+    ``LeanSilicon.Test.Fixtures.mix64,
+    ``LeanSilicon.Test.Fixtures.iterMix,
+    ``LeanSilicon.Test.Fixtures.VaultKey.ctEq,
+    ``LeanSilicon.Test.Fixtures.checkVaultPin
+  ]
+  let mut secretArmFuncs : Array EmittedArmFunc := #[]
+  for dn in decls do
+    let fn ← runCore env do
+      match ← compileEnvDeclToLowIR dn with
+      | .ok f => return f
+      | .error e => throwError "ImpureBridge failed on {dn}: {e}"
+    let errs := checkFunc fn
+    if !errs.isEmpty then
+      throw <| IO.userError s!"LowIR.Check failed on {dn}: {errs.map toString}"
+    let ef ← unwrapArm (compileArmFunc fn)
+    if dn == ``LeanSilicon.Test.Fixtures.ctEq4 then
+      let gotWords := ef.insns.toList.map (·.word)
+      if gotWords != LeanSilicon.Verify.Arm64CtEq4Proof.ctEq4ArmWords then
+        throw <| IO.userError "DRIFT: live ARM64 ctEq4 words diverged from Arm64CtEq4Proof!"
+      IO.println "  [ARM64-PROOF-LOCK] live ImpureBridge ctEq4 -> 248-byte A64 == Arm64CtEq4Proof.ctEq4_arm64_compiled_bytes_correct"
+    else if dn == ``LeanSilicon.Test.Fixtures.selectBit then
+      if reprStr fn != reprStr LeanSilicon.Verify.Arm64CtEq4Proof.selectBitLowIR then
+        throw <| IO.userError "DRIFT: live ImpureBridge selectBit LowIR diverged from Arm64CtEq4Proof!"
+      if ef.insns.toList.map (·.word) != LeanSilicon.Verify.Arm64CtEq4Proof.selectBitArmWords then
+        throw <| IO.userError "DRIFT: live ARM64 selectBit words diverged from Arm64CtEq4Proof!"
+      IO.println "  [ARM64-PROOF-LOCK] live ImpureBridge selectBit -> 204-byte A64 == Arm64CtEq4Proof.selectBit_arm64_compiled_bytes_correct"
+    else if dn == ``LeanSilicon.Test.Fixtures.selectMask then
+      if reprStr fn != reprStr LeanSilicon.Verify.Arm64CtEq4Proof.selectMaskLowIR then
+        throw <| IO.userError "DRIFT: live ImpureBridge selectMask LowIR diverged from Arm64CtEq4Proof!"
+      if ef.insns.toList.map (·.word) != LeanSilicon.Verify.Arm64CtEq4Proof.selectMaskArmWords then
+        throw <| IO.userError "DRIFT: live ARM64 selectMask words diverged from Arm64CtEq4Proof!"
+      IO.println "  [ARM64-PROOF-LOCK] live ImpureBridge selectMask -> 140-byte A64 == Arm64CtEq4Proof.selectMask_arm64_compiled_bytes_correct"
+    secretArmFuncs := secretArmFuncs.push ef
+  let wipeArmEf ← unwrapArm (compileArmFunc secretStackWipeFunc)
+  let ctMemArmEf ← unwrapArm (compileArmFunc ctMemEqualLowIRFunc)
+  secretArmFuncs := secretArmFuncs ++ #[wipeArmEf, ctMemArmEf]
+
+  let demoArmMachO := emitArm64MachO #[] secretArmFuncs (.macos 14 0)
+  let demoArmElf := emitArm64Object #[] secretArmFuncs
+  IO.FS.writeBinFile "build/lean_silicon_demo_arm64.o" demoArmMachO
+  IO.FS.writeBinFile "build/lean_silicon_demo_arm64_elf.o" demoArmElf
+  let leakyArmFn ← runCore env do
+    match ← compileEnvDeclToLowIR ``LeanSilicon.Test.Fixtures.leakyBranch with
+    | .ok f => return f
+    | .error e => throwError "ImpureBridge failed on leakyBranch: {e}"
+  let leakyArmEf ← unwrapArm (compileArmFunc leakyArmFn)
+  let leakyArmElf := emitArm64Object #[] #[leakyArmEf]
+  IO.FS.writeBinFile "build/lean_silicon_leaky_arm64_elf.o" leakyArmElf
+  IO.println s!"  [ARM64-OBJ]   wrote demo Mach-O ({demoArmMachO.size} B), demo ELF64 ({demoArmElf.size} B), leaky ELF64 ({leakyArmElf.size} B) — all Arm64.decode OK"
+
+  let seSec ← unwrapArm (linkArmForSim #[] secretArmFuncs)
+  let symOf (dn : Name) : String := LeanSilicon.Frontend.LeanCompat.symbolNameOf env dn
+
+  -- Real SiloEl2-pattern @[secret] + @* stack-allocated VaultKey constant-step & stack-wipe check
+  let pinGood : Array UInt64 := #[0x53494C4F5F4B4559, 0x323032365F454C32, 0x41524D36345F5049, 0x58454C5F50524F21]
+  let pinBad  : Array UInt64 := #[0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444]
+  let pinSym := symOf ``LeanSilicon.Test.Fixtures.checkVaultPin
+  let (pgRes, pgRegs, sePg, pgSteps) ← unwrapArm (callSymOnArm64 seSec pinSym pinGood)
+  assertEq "arm64 checkVaultPin(good)" pgRes 1
+  checkArmSecretRegsZeroed "arm64 checkVaultPin(good)" pgRegs
+  let (pbRes, pbRegs, sePb, pbSteps) ← unwrapArm (callSymOnArm64 seSec pinSym pinBad)
+  assertEq "arm64 checkVaultPin(bad)" pbRes 0
+  checkArmSecretRegsZeroed "arm64 checkVaultPin(bad)" pbRegs
+  if pgSteps != pbSteps then
+    throw <| IO.userError s!"ARM64 TIMING LEAK in checkVaultPin: good={pgSteps}, bad={pbSteps}"
+  for off in [1:256] do
+    let a := (0x7FFF0000 : UInt64) - UInt64.ofNat off
+    if sePg.mem.getD a 0 != sePb.mem.getD a 0 then
+      throw <| IO.userError s!"ARM64 VAULT STACK RESIDUE LEAK at [sp-{off}]"
+  IO.println s!"  [DEEPMIND-ARM64] checkVaultPin (@[secret] @* VaultKey): PASS (match={pgSteps} steps == mismatch={pbSteps} steps, x1..x17 zeroed, x18 preserved, 0 stack residue)"
+
+  let ctCases : Array (Array UInt64) := #[
+    #[1, 2, 3, 4, 1, 2, 3, 4],
+    #[0xdeadbeefcafebabe, 0x0123456789abcdef, 0xffffffffffffffff, 42,
+      0xdeadbeefcafebabe, 0x0123456789abcdef, 0xffffffffffffffff, 42],
+    #[1, 2, 3, 4, 1, 2, 3, 5],
+    #[1, 2, 3, 4, 1, 2, 9, 4]
+  ]
+  for args in ctCases do
+    let (got, regs, _, _) ← unwrapArm (callSymOnArm64 seSec (symOf ``LeanSilicon.Test.Fixtures.ctEq4) args)
+    assertEq "arm64 ctEq4" got (ctEq4 args[0]! args[1]! args[2]! args[3]! args[4]! args[5]! args[6]! args[7]!)
+    checkArmSecretRegsZeroed "arm64 ctEq4" regs
+
+  let (gSel, rSel, _, _) ← unwrapArm (callSymOnArm64 seSec (symOf ``LeanSilicon.Test.Fixtures.selectBit) #[1, 0x1111, 0x2222])
+  assertEq "arm64 selectBit" gSel 0x1111
+  checkArmSecretRegsZeroed "arm64 selectBit" rSel
+  let (gIter, _, _, _) ← unwrapArm (callSymOnArm64 seSec (symOf ``LeanSilicon.Test.Fixtures.iterMix) #[0xcbf29ce484222325, 16])
+  assertEq "arm64 iterMix(16)" gIter (iterMix 0xcbf29ce484222325 16)
+  testArm64SecretWipeAndCt seSec
+
+private def testArm64Boxed (env : Environment) : IO Unit := do
+  let symOf (dn : Name) : String := LeanSilicon.Frontend.LeanCompat.symbolNameOf env dn
+  let lowMod ← runCore env do
+    match ← compileModuleToLowIR `LeanSilicon.Test.BoxedFixtures #[] with
+    | .ok m => return m
+    | .error e => throwError "compileModuleToLowIR failed: {e}"
+  let mut armBoxed : Array EmittedArmFunc := #[]
+  for fn in lowMod.funcs do
+    let ef ← unwrapArm (compileArmFunc fn)
+    armBoxed := armBoxed.push ef
+  let boxedMachO := emitArm64MachO lowMod.globals armBoxed (.macos 14 0)
+  let boxedIosMachO := emitArm64MachO lowMod.globals armBoxed (.ios 16 0)
+  let boxedElf := emitArm64Object lowMod.globals armBoxed
+  IO.FS.writeBinFile "build/lean_silicon_boxed_arm64.o" boxedMachO
+  IO.FS.writeBinFile "build/lean_silicon_boxed_ios.o" boxedIosMachO
+  IO.FS.writeBinFile "build/lean_silicon_boxed_arm64_elf.o" boxedElf
+  IO.println s!"  [ARM64-OBJ]   BoxedFixtures: {armBoxed.size} funcs, {lowMod.globals.size} globals -> macOS Mach-O ({boxedMachO.size} B), iOS Mach-O ({boxedIosMachO.size} B), AArch64 ELF64 ({boxedElf.size} B)"
+
+  let seB0 ← unwrapArm (linkArmForSim lowMod.globals armBoxed)
+  let initSym := LeanSilicon.Frontend.LeanCompat.moduleInitFnName env `LeanSilicon.Test.BoxedFixtures
+  let (initRes, _, seB1, initSteps) ← unwrapArm (callSymOnArm64 seB0 initSym #[1])
+  let mut seB := LeanSilicon.Verify.Arm64Sim.simDecObj seB1 initRes
+  if seB.liveAllocs != 0 then
+    throw <| IO.userError s!"ARM64 MEMORY LEAK after {initSym}: liveAllocs={seB.liveAllocs}"
+  let mut totalSteps := initSteps
+
+  let runArmCase (label : String) (dn : Name) (args : Array UInt64) (expected : UInt64)
+      (cur : ArmSimEnv) : IO (ArmSimEnv × Nat) := do
+    let (got, _, se', st) ← unwrapArm (callSymOnArm64 cur (symOf dn) args 250000)
+    assertEq label got expected
+    if se'.liveAllocs != 0 then
+      throw <| IO.userError s!"ARM64 MEMORY LEAK after {label}: liveAllocs={se'.liveAllocs}"
+    return (se', st)
+
+  let armCases : Array (String × Name × Array UInt64 × UInt64) := #[
+    ("arm64 testListFbip(25)",          ``LeanSilicon.Test.BoxedFixtures.testListFbip,    #[25],          testListFbip 25),
+    ("arm64 testTree(15)",              ``LeanSilicon.Test.BoxedFixtures.testTree,        #[15],          testTree 15),
+    ("arm64 testClosures(10)",          ``LeanSilicon.Test.BoxedFixtures.testClosures,    #[10],          testClosures 10),
+    ("arm64 testBoxedOption(100,0)",    ``LeanSilicon.Test.BoxedFixtures.testBoxedOption, #[100, 0],      testBoxedOption 100 0),
+    ("arm64 testBoxedOption(12345,67)", ``LeanSilicon.Test.BoxedFixtures.testBoxedOption, #[12345, 67],   testBoxedOption 12345 67),
+    ("arm64 testNatOps(100,7)",         ``LeanSilicon.Test.BoxedFixtures.testNatOps,      #[100, 7],      testNatOps 100 7),
+    ("arm64 testNatOps(42,42)",         ``LeanSilicon.Test.BoxedFixtures.testNatOps,      #[42, 42],      testNatOps 42 42),
+    ("arm64 testArrayOps(12)",          ``LeanSilicon.Test.BoxedFixtures.testArrayOps,    #[12],          testArrayOps 12),
+    ("arm64 testStringOps(0)",          ``LeanSilicon.Test.BoxedFixtures.testStringOps,   #[0],           testStringOps 0),
+    ("arm64 testStringOps(1)",          ``LeanSilicon.Test.BoxedFixtures.testStringOps,   #[1],           testStringOps 1),
+    ("arm64 testByteArray(32)",         ``LeanSilicon.Test.BoxedFixtures.testByteArray,   #[32],          testByteArray 32),
+    ("arm64 testGlobalsFn(100)",        ``LeanSilicon.Test.BoxedFixtures.testGlobalsFn,   #[100],         testGlobalsFn 100)
+  ]
+  for (lbl, dn, args, exp) in armCases do
+    let (se', st) ← runArmCase lbl dn args exp seB
+    seB := se'; totalSteps := totalSteps + st
+
+  let (ioRes, _, seIo1, stIo) ← unwrapArm (callSymOnArm64 seB (symOf ``LeanSilicon.Test.BoxedFixtures.ioCompute) #[((10 : UInt64) <<< 1) ||| 1] 250000)
+  assertEq "arm64 ioCompute(10).tag" (UInt64.ofNat (seIo1.mem.getD (ioRes + 7) 0).toNat) 0
+  assertEq "arm64 ioCompute(10).val" (LeanSilicon.Verify.Arm64Sim.fmReadU64LE seIo1.mem (ioRes + 8)) ((UInt64.ofNat (fibNat 10 + listSum smallList) <<< 1) ||| 1)
+  seB := LeanSilicon.Verify.Arm64Sim.simDecObj seIo1 ioRes
+  if seB.liveAllocs != 0 then
+    throw <| IO.userError s!"ARM64 MEMORY LEAK after ioCompute(10): liveAllocs={seB.liveAllocs}"
+  totalSteps := totalSteps + stIo
+  IO.println s!"  [DEEPMIND-ARM64] BoxedFixtures ({armCases.size + 1}/{armCases.size + 1} PASS): {totalSteps} formal Arm64 steps, {seB.totalAllocs} heap allocs, {seB.totalFrees} frees, liveAllocs={seB.liveAllocs}"
+
+private def testFloatSuite (env : Environment) : IO Unit := do
+  IO.println "=== Float / Float32 / FloatArray Verification (Rattle x86-64 SSE2 + DeepMind ARM64 FP) ==="
+  -- 1. x86-64 Rattle SSE2 formal simulation on standalone FP functions
+  let f64ArithEf ← compileCheckedEnvDecl env ``LeanSilicon.Test.FloatFixtures.f64Arith
+  let f64CmpEf   ← compileCheckedEnvDecl env ``LeanSilicon.Test.FloatFixtures.f64CmpMask
+  let f32RtEf    ← compileCheckedEnvDecl env ``LeanSilicon.Test.FloatFixtures.f32RoundTrip
+  let u64HiEf    ← compileCheckedEnvDecl env ``LeanSilicon.Test.FloatFixtures.u64HighBitToF64Bits
+  let clampU64Ef ← compileCheckedEnvDecl env ``LeanSilicon.Test.FloatFixtures.f64ClampUInt64
+  let clampI64Ef ← compileCheckedEnvDecl env ``LeanSilicon.Test.FloatFixtures.f64ClampInt64
+  let clampU8Ef  ← compileCheckedEnvDecl env ``LeanSilicon.Test.FloatFixtures.f64ClampUInt8
+  let runX86Fp (lbl : String) (ef : EmittedFunc) (intArgs fpArgs : Array UInt64) : IO (UInt64 × UInt64) := do
+    match runFuncOnX86Fp ef intArgs fpArgs with
+    | .ok (rax, xmm0, _, _, _) => return (rax, xmm0)
+    | .error e => throw <| IO.userError s!"X86 FP sim failed for {lbl}: {e}"
+  let (_, gotArith) ← runX86Fp "x86 f64Arith" f64ArithEf #[] #[(3.5 : Float).toBits, (2.0 : Float).toBits, (4.0 : Float).toBits]
+  assertEq "x86 f64Arith(3.5,2.0,4.0)" gotArith (f64Arith 3.5 2.0 4.0).toBits
+  let (gotCmp1, _) ← runX86Fp "x86 f64Cmp(1.5,2.5)" f64CmpEf #[] #[(1.5 : Float).toBits, (2.5 : Float).toBits]
+  assertEq "x86 f64Cmp(1.5,2.5)" gotCmp1 (f64CmpMask 1.5 2.5)
+  let (gotCmpEq, _) ← runX86Fp "x86 f64Cmp(3.0,3.0)" f64CmpEf #[] #[(3.0 : Float).toBits, (3.0 : Float).toBits]
+  assertEq "x86 f64Cmp(3.0,3.0)" gotCmpEq (f64CmpMask 3.0 3.0)
+  let nanBits : UInt64 := 0x7FF8000000000000
+  let infBits : UInt64 := 0x7FF0000000000000
+  let (gotCmpNan, _) ← runX86Fp "x86 f64Cmp(NaN,1.0)" f64CmpEf #[] #[nanBits, (1.0 : Float).toBits]
+  assertEq "x86 f64Cmp(NaN,1.0)" gotCmpNan (f64CmpMask (Float.ofBits nanBits) 1.0)
+  let (gotCmpInf, _) ← runX86Fp "x86 f64Cmp(Inf,1.0)" f64CmpEf #[] #[infBits, (1.0 : Float).toBits]
+  assertEq "x86 f64Cmp(Inf,1.0)" gotCmpInf (f64CmpMask (Float.ofBits infBits) 1.0)
+  let (_, gotF32) ← runX86Fp "x86 f32RoundTrip" f32RtEf #[] #[(1.25 : Float32).toBits.toUInt64, (2.5 : Float32).toBits.toUInt64]
+  assertEq "x86 f32RoundTrip(1.25,2.5)" (gotF32 &&& 0xFFFFFFFF) (f32RoundTrip 1.25 2.5).toBits.toUInt64
+  -- Test UInt64 >= 2^63 conversion (high bit set!)
+  let hiU64 : UInt64 := 0x923456789ABCDEF1
+  let (gotHi, _) ← runX86Fp "x86 u64HighBit" u64HiEf #[hiU64] #[]
+  assertEq "x86 u64HighBitToF64Bits(hi)" gotHi (u64HighBitToF64Bits hiU64)
+  let (gotLo, _) ← runX86Fp "x86 u64LowBit" u64HiEf #[123456789] #[]
+  assertEq "x86 u64HighBitToF64Bits(lo)" gotLo (u64HighBitToF64Bits 123456789)
+  -- Test clamping & NaN -> 0
+  for x in #[(0.0 : Float), (-5.5 : Float), (42.9 : Float), (300.0 : Float), (1.2e19 : Float), (1.0e25 : Float), Float.ofBits nanBits] do
+    let (gU64, _) ← runX86Fp "x86 clampU64" clampU64Ef #[] #[x.toBits]
+    assertEq s!"x86 f64ClampUInt64({x})" gU64 (f64ClampUInt64 x)
+    let (gI64, _) ← runX86Fp "x86 clampI64" clampI64Ef #[] #[x.toBits]
+    assertEq s!"x86 f64ClampInt64({x})" gI64 (f64ClampInt64 x)
+    let (gU8, _) ← runX86Fp "x86 clampU8" clampU8Ef #[] #[x.toBits]
+    assertEq s!"x86 f64ClampUInt8({x})" gU8 (f64ClampUInt8 x)
+  IO.println "  [RATTLE-X86-FP] Float/Float32 SSE2 formal simulation PASS (29 cases: arith, NaN/Inf, f32, hi-u64, clamping)"
+
+  -- 2. Whole-module ARM64 compile + DeepMind formal FP simulation (including FloatArray & call-crossing!)
+  let modIr ← runCore env do
+    match ← compileModuleToLowIR `LeanSilicon.Test.FloatFixtures #[] with
+    | .ok m => return m
+    | .error e => throwError "compileModuleToLowIR(FloatFixtures) failed: {e}"
+  let mut armEmitted : Array EmittedArmFunc := #[]
+  for f in modIr.funcs do
+    match compileArmFunc f with
+    | .ok ef => armEmitted := armEmitted.push ef
+    | .error e => throw <| IO.userError s!"ARM64 compile failed for {f.name}: {e}"
+  let macObj := emitArm64MachO modIr.globals armEmitted (.macos 14 0)
+  IO.FS.writeBinFile "build/lean_silicon_float_arm64.o" macObj
+  let symOf (dn : Name) : String := LeanSilicon.Frontend.LeanCompat.symbolNameOf env dn
+  let unwrapArm {α} (r : Except String α) : IO α :=
+    match r with | .ok v => pure v | .error e => throw <| IO.userError s!"Arm64Sim(Float) error: {e}"
+  let mut se ← unwrapArm (linkArmForSim modIr.globals armEmitted)
+  let (initRes, _, se1, _) ← unwrapArm (callSymOnArm64 se (LeanSilicon.Frontend.LeanCompat.moduleInitFnName env `LeanSilicon.Test.FloatFixtures) #[1])
+  assertEq "arm64 init FloatFixtures.tag" (UInt64.ofNat (se1.mem.getD (initRes + 7) 0).toNat) 0
+  se := LeanSilicon.Verify.Arm64Sim.simDecObj se1 initRes
+  let (_, aArith, se2, _) ← unwrapArm (callSymOnArm64Fp se (symOf ``LeanSilicon.Test.FloatFixtures.f64Arith) #[] #[(3.5 : Float).toBits, (2.0 : Float).toBits, (4.0 : Float).toBits])
+  assertEq "arm64 f64Arith" aArith (f64Arith 3.5 2.0 4.0).toBits
+  let (aCmpNan, _, se3, _) ← unwrapArm (callSymOnArm64Fp se2 (symOf ``LeanSilicon.Test.FloatFixtures.f64CmpMask) #[] #[nanBits, (1.0 : Float).toBits])
+  assertEq "arm64 f64Cmp(NaN)" aCmpNan (f64CmpMask (Float.ofBits nanBits) 1.0)
+  let (_, aF32, se4, _) ← unwrapArm (callSymOnArm64Fp se3 (symOf ``LeanSilicon.Test.FloatFixtures.f32RoundTrip) #[] #[(1.25 : Float32).toBits.toUInt64, (2.5 : Float32).toBits.toUInt64])
+  assertEq "arm64 f32RoundTrip" (aF32 &&& 0xFFFFFFFF) (f32RoundTrip 1.25 2.5).toBits.toUInt64
+  let (aHi, _, se5, _) ← unwrapArm (callSymOnArm64Fp se4 (symOf ``LeanSilicon.Test.FloatFixtures.u64HighBitToF64Bits) #[hiU64] #[])
+  assertEq "arm64 u64HighBit" aHi (u64HighBitToF64Bits hiU64)
+  let (_, aMix, se6, _) ← unwrapArm (callSymOnArm64Fp se5 (symOf ``LeanSilicon.Test.FloatFixtures.testMixAndCallCrossing) #[3, 7] #[(2.5 : Float).toBits, (4.25 : Float).toBits])
+  assertEq "arm64 testMixAndCallCrossing" aMix (testMixAndCallCrossing 3 2.5 7 4.25).toBits
+  let (_, aVec, se7, _) ← unwrapArm (callSymOnArm64Fp se6 (symOf ``LeanSilicon.Test.FloatFixtures.vec2NormSq) #[] #[(3.0 : Float).toBits, (4.0 : Float).toBits])
+  assertEq "arm64 vec2NormSq" aVec (vec2NormSq 3.0 4.0).toBits
+  let (aDot, _, se8, _) ← unwrapArm (callSymOnArm64Fp se7 (symOf ``LeanSilicon.Test.FloatFixtures.testFloatArrayDot) #[10] #[])
+  assertEq "arm64 testFloatArrayDot(10)" aDot (testFloatArrayDot 10)
+  if se8.liveAllocs != 0 then
+    throw <| IO.userError s!"ARM64 FLOAT MEMORY LEAK: liveAllocs={se8.liveAllocs}"
+  IO.println s!"  [DEEPMIND-ARM64-FP] FloatFixtures PASS (arith, NaN, f32, hi-u64, mixed int+FP call-crossing d8..d15, Vec2, FloatArray dot={aDot}, liveAllocs=0, Mach-O={macObj.size} B)"
+
+private def testHardwareOps : IO Unit := do
+  -- Build a LowIR function containing volatile MMIO loads/stores, barriers, pause, wfi, timer, and ARM64 sysregs
+  -- including a duplicate volatileLoad (must NOT be CSE'd) and an unused volatileLoad (must NOT be DCE'd).
+  let bodyArm : Array LowIR.Instr := #[
+    .volatileLoad 10 .w8  0 0,
+    .volatileLoad 11 .w8  0 0,     -- duplicate volatile load: Opt must keep both!
+    .volatileLoad 12 .w16 0 2,
+    .volatileLoad 13 .w32 0 4,
+    .volatileLoad 14 .w64 0 8,
+    .volatileLoad 15 .w32 0 12,    -- dead volatile load: Opt must keep it!
+    .volatileStore .w8  0 0  1,
+    .volatileStore .w16 0 2  1,
+    .volatileStore .w32 0 4  1,
+    .volatileStore .w64 0 8  1,
+    .memBarrier .full,
+    .memBarrier .dsb,
+    .memBarrier .isb,
+    .hwPause,
+    .hwWfi,
+    .hwTimer 16,
+    .armSysRegRead 17 0x5F01,      -- cntpct_el0
+    .armSysRegRead 18 0x5F00,      -- cntfrq_el0
+    .armSysRegRead 19 0x4005,      -- mpidr_el1
+    .armSysRegRead 20 0x4212,      -- CurrentEL
+    .bin 21 .add 10 11,
+    .bin 22 .add 21 12,
+    .bin 23 .add 22 13,
+    .bin 24 .add 23 14,
+    .bin 25 .add 24 16,
+    .bin 26 .add 25 17,
+    .bin 27 .add 26 18,
+    .bin 28 .add 27 19,
+    .bin 29 .add 28 20
+  ]
+  let fnArm : LowIR.Func := {
+    name := "hwOpsArmTest", symbol := "hwOpsArmTest", exported := true, secret := false,
+    params := #[0, 1],
+    blocks := #[{ id := 0, params := #[], instrs := bodyArm, term := .ret (some 29) }]
+  }
+  -- 1. Verify LowIR.Opt preserves ALL volatile loads/stores/barriers/hw ops (no CSE/DCE)
+  let opted := LowIR.Opt.optFunc fnArm
+  let optInstrs := opted.blocks[0]!.instrs
+  let volLoadCount := optInstrs.foldl (fun n i => match i with | .volatileLoad .. => n + 1 | _ => n) 0
+  let volStoreCount := optInstrs.foldl (fun n i => match i with | .volatileStore .. => n + 1 | _ => n) 0
+  let barrierCount := optInstrs.foldl (fun n i => match i with | .memBarrier .. => n + 1 | _ => n) 0
+  let sysRegCount := optInstrs.foldl (fun n i => match i with | .armSysRegRead .. => n + 1 | _ => n) 0
+  assertEq "Opt preserves all 6 volatileLoads (no CSE/DCE)" (UInt64.ofNat volLoadCount) 6
+  assertEq "Opt preserves all 4 volatileStores" (UInt64.ofNat volStoreCount) 4
+  assertEq "Opt preserves all 3 memBarriers" (UInt64.ofNat barrierCount) 3
+  assertEq "Opt preserves all 4 armSysRegReads" (UInt64.ofNat sysRegCount) 4
+
+  -- 2. Verify ARM64 lowering + DeepMind Arm64.decode round-trip + exact hardware opcodes
+  let efArm ← match compileArmFunc fnArm with
+    | .ok ef => pure ef
+    | .error e => throw <| IO.userError s!"compileArmFunc(hwOpsArmTest) failed: {e}"
+  let mut armWords : Array UInt32 := #[]
+  let mut off := 0
+  while off + 4 <= efArm.code.size do
+    let w : UInt32 :=
+      (efArm.code.get! off).toUInt32 |||
+      ((efArm.code.get! (off + 1)).toUInt32 <<< 8) |||
+      ((efArm.code.get! (off + 2)).toUInt32 <<< 16) |||
+      ((efArm.code.get! (off + 3)).toUInt32 <<< 24)
+    armWords := armWords.push w
+    off := off + 4
+  for expected in #[0xd5033fbf, 0xd5033f9f, 0xd5033fdf, 0xd503203f, 0xd503207f] do
+    if !armWords.contains expected then
+      throw <| IO.userError s!"ARM64 hwOps missing expected word 0x{Nat.toDigits 16 expected.toNat |> String.ofList}"
+  -- Check MRS encodings (ignoring Rt bottom 5 bits)
+  for sysBase in #[0xd53be020, 0xd53be000, 0xd53800a0, 0xd5384240] do
+    if !armWords.any (fun w => (w &&& 0xFFFFFFE0) == sysBase) then
+      throw <| IO.userError s!"ARM64 hwOps missing expected MRS base 0x{Nat.toDigits 16 sysBase.toNat |> String.ofList}"
+
+  -- 3. Verify x86-64 lowering + Rattle X86.encodeDecodes round-trip
+  let bodyX86 : Array LowIR.Instr := #[
+    .volatileLoad 10 .w8  0 0,
+    .volatileLoad 11 .w16 0 2,
+    .volatileLoad 12 .w32 0 4,
+    .volatileLoad 13 .w64 0 8,
+    .volatileStore .w8  0 0 1,
+    .volatileStore .w16 0 2 1,
+    .volatileStore .w32 0 4 1,
+    .volatileStore .w64 0 8 1,
+    .memBarrier .full,
+    .memBarrier .isb,
+    .hwPause,
+    .atomicFetchAdd32 19 0 1,
+    .atomicXchg32 20 0 1,
+    .hwTimer 14,
+    .bin 15 .add 10 11,
+    .bin 16 .add 15 12,
+    .bin 17 .add 16 13,
+    .bin 21 .add 17 19,
+    .bin 22 .add 21 20,
+    .bin 18 .add 22 14
+  ]
+  let fnX86 : LowIR.Func := {
+    name := "hwOpsX86Test", symbol := "hwOpsX86Test", exported := true, secret := false,
+    params := #[0, 1],
+    blocks := #[{ id := 0, params := #[], instrs := bodyX86, term := .ret (some 18) }]
+  }
+  let efX86 ← match compileFunc fnX86 with
+    | .ok ef => pure ef
+    | .error e => throw <| IO.userError s!"compileFunc(hwOpsX86Test) failed: {e}"
+  let _ ← match checkEncodeRoundTrip efX86 with
+    | .ok n => pure n | .error e => throw <| IO.userError s!"hwOpsX86Test Rattle roundtrip failed: {e}"
+  let armAtomFn : LowIR.Func := {
+    name := "atomArmTest", symbol := "atomArmTest", exported := true, secret := false,
+    params := #[0, 1],
+    blocks := #[{
+      id := 0, params := #[],
+      instrs := #[
+        .atomicFetchAdd32 2 0 1,
+        .atomicFetchAdd32 3 0 1,
+        .atomicXchg32 4 0 1,
+        .bin 5 .add 2 3,
+        .bin 6 .add 5 4
+      ],
+      term := .ret (some 6)
+    }]
+  }
+  let optAtom := LowIR.Opt.optFunc armAtomFn
+  let atomCnt := optAtom.blocks[0]!.instrs.foldl (fun n i => match i with | .atomicFetchAdd32 .. | .atomicXchg32 .. => n + 1 | _ => n) 0
+  assertEq "Opt preserves all 3 atomic RMW ops (no CSE/DCE)" (UInt64.ofNat atomCnt) 3
+  let _ ← match compileArmFunc armAtomFn with
+    | .ok ef => pure ef
+    | .error e => throw <| IO.userError s!"compileArmFunc(atomArmTest) failed: {e}"
+
+  -- 4. Verify LowIR.Check rejects hwTimer / armSysRegRead / hwWfi inside @[secret]
+  for (label, badInstr) in #[("hwTimer", LowIR.Instr.hwTimer 1), ("armSysRegRead", LowIR.Instr.armSysRegRead 1 0x5F01), ("hwWfi", LowIR.Instr.hwWfi)] do
+    let badFn : LowIR.Func := {
+      name := s!"secretBad_{label}", symbol := s!"secretBad_{label}", exported := true, secret := true,
+      params := #[0],
+      blocks := #[{ id := 0, params := #[], instrs := #[badInstr], term := .ret (some 0) }]
+    }
+    if (LowIR.checkFunc badFn).isEmpty then
+      throw <| IO.userError s!"LowIR.Check failed to reject {label} in secret function"
+  IO.println s!"  [HW-OPS]     volatileLoad/Store + barriers + pause/wfi + rdtsc/mrs PASS (x86={efX86.code.size} B Rattle-verified, arm64={efArm.code.size} B DeepMind-verified, Opt non-CSE/DCE + secret-gate verified)"
+
+private def testMiniCompilerAndRt : IO Unit := do
+  IO.println "=== Mini -> LowIR Frontend + Native MiniRt Suite (x86-64 + ARM64) ==="
+  -- 1. Mini/Secret (`silo_secret_equal` & `silo_secret_select`) lowered directly from JSON
+  let secretJson :=
+    "{\"source\":\"Mini/Secret.lean\",\"secret\":true,\"globals\":[],\"arrays\":[],\"others\":[]," ++
+    "\"functions\":[" ++
+      "{\"name\":\"silo_secret_equal\",\"parameters\":[\"a\",\"b\",\"size\"]," ++
+       "\"seen\":{\"result\":\"uint8_t\",\"parameters\":[\"lean_object *\",\"lean_object *\",\"size_t\"]}," ++
+       "\"body\":[" ++
+         "{\"k\":\"set\",\"name\":\"differ\",\"val\":{\"k\":\"lit\",\"v\":\"0\"}}," ++
+         "{\"k\":\"set\",\"name\":\"i\",\"val\":{\"k\":\"lit\",\"v\":\"0\"}}," ++
+         "{\"k\":\"loop\",\"cond\":{\"k\":\"op\",\"o\":\"lt\",\"a\":{\"k\":\"var\",\"name\":\"i\"},\"b\":{\"k\":\"var\",\"name\":\"size\"}}," ++
+          "\"body\":[" ++
+            "{\"k\":\"set\",\"name\":\"differ\",\"val\":{\"k\":\"op\",\"o\":\"or\",\"a\":{\"k\":\"var\",\"name\":\"differ\"}," ++
+              "\"b\":{\"k\":\"op\",\"o\":\"xor\"," ++
+                "\"a\":{\"k\":\"part\",\"bytes\":1,\"addr\":{\"k\":\"op\",\"o\":\"add\",\"a\":{\"k\":\"op\",\"o\":\"add\",\"a\":{\"k\":\"var\",\"name\":\"a\"},\"b\":{\"k\":\"lit\",\"v\":\"24\"}},\"b\":{\"k\":\"var\",\"name\":\"i\"}}}," ++
+                "\"b\":{\"k\":\"part\",\"bytes\":1,\"addr\":{\"k\":\"op\",\"o\":\"add\",\"a\":{\"k\":\"op\",\"o\":\"add\",\"a\":{\"k\":\"var\",\"name\":\"b\"},\"b\":{\"k\":\"lit\",\"v\":\"24\"}},\"b\":{\"k\":\"var\",\"name\":\"i\"}}}}}}," ++
+            "{\"k\":\"hide\",\"name\":\"differ\"}," ++
+            "{\"k\":\"set\",\"name\":\"i\",\"val\":{\"k\":\"op\",\"o\":\"add\",\"a\":{\"k\":\"var\",\"name\":\"i\"},\"b\":{\"k\":\"lit\",\"v\":\"1\"}}}]}," ++
+         "{\"k\":\"give\",\"val\":{\"k\":\"op\",\"o\":\"shr\",\"a\":{\"k\":\"op\",\"o\":\"sub\",\"a\":{\"k\":\"var\",\"name\":\"differ\"},\"b\":{\"k\":\"lit\",\"v\":\"1\"}},\"b\":{\"k\":\"lit\",\"v\":\"63\"}}}]}," ++
+      "{\"name\":\"silo_secret_select\",\"parameters\":[\"bit\",\"x\",\"y\"]," ++
+       "\"seen\":{\"result\":\"uint64_t\",\"parameters\":[\"uint8_t\",\"uint64_t\",\"uint64_t\"]}," ++
+       "\"body\":[" ++
+         "{\"k\":\"set\",\"name\":\"mask\",\"val\":{\"k\":\"op\",\"o\":\"sub\",\"a\":{\"k\":\"lit\",\"v\":\"0\"},\"b\":{\"k\":\"op\",\"o\":\"and\",\"a\":{\"k\":\"var\",\"name\":\"bit\"},\"b\":{\"k\":\"lit\",\"v\":\"1\"}}}}," ++
+         "{\"k\":\"hide\",\"name\":\"mask\"}," ++
+         "{\"k\":\"give\",\"val\":{\"k\":\"op\",\"o\":\"xor\",\"a\":{\"k\":\"var\",\"name\":\"y\"},\"b\":{\"k\":\"op\",\"o\":\"and\",\"a\":{\"k\":\"op\",\"o\":\"xor\",\"a\":{\"k\":\"var\",\"name\":\"x\"},\"b\":{\"k\":\"var\",\"name\":\"y\"}},\"b\":{\"k\":\"var\",\"name\":\"mask\"}}}}]}" ++
+    "]}"
+  let secMod ← match compileMiniJsonToLowIR secretJson true with
+    | .ok m => pure m
+    | .error e => throw <| IO.userError s!"MiniLower(Secret) failed: {e}"
+  let secErrs := checkModule secMod
+  if !secErrs.isEmpty then
+    throw <| IO.userError s!"LowIR.Check(Mini/Secret) failed: {secErrs.map toString}"
+
+  -- Compile Mini/Secret on x86-64 Rattle + formal simulation
+  let mut secX86 : Array EmittedFunc := #[]
+  for f in secMod.funcs do
+    let ef ← match compileFunc f with
+      | .ok e => pure e | .error e => throw <| IO.userError s!"x86 compileFunc({f.name}) failed: {e}"
+    let _ ← match checkEncodeRoundTrip ef with
+      | .ok n => pure n | .error e => throw <| IO.userError s!"x86 roundtrip({f.name}) failed: {e}"
+    secX86 := secX86.push ef
+  let eqX86 := secX86[0]!
+  let selX86 := secX86[1]!
+  -- Test dirty upper bits in uint8_t `bit` parameter (0xAB00 -> 0, 0xAB01 -> 1)
+  let (s0, r0, _, st0) ← match runFuncOnX86 selX86 #[0xAB00, 0x1111222233334444, 0x5555666677778888] with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "mini x86 silo_secret_select(0)" s0 0x5555666677778888
+  checkSecretRegsZeroed "mini x86 silo_secret_select(0)" r0
+  let (s1, r1, _, st1) ← match runFuncOnX86 selX86 #[0xAB01, 0x1111222233334444, 0x5555666677778888] with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "mini x86 silo_secret_select(1)" s1 0x1111222233334444
+  checkSecretRegsZeroed "mini x86 silo_secret_select(1)" r1
+  if st0 != st1 then throw <| IO.userError s!"TIMING LEAK in mini silo_secret_select: {st0} vs {st1}"
+
+  let objA : BitVec 64 := 0x600000#64
+  let objB : BitVec 64 := 0x601000#64
+  let d1 := ByteArray.mk #[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+  let d2 := ByteArray.mk #[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,99]
+  let memEq := writeBytesAt (writeBytesAt (fun _ => 0#8) (objA + 24#64) d1) (objB + 24#64) d1
+  let (eEq, reEq, _, seEq) ← match runFuncOnX86 eqX86 #[objA.toNat.toUInt64, objB.toNat.toUInt64, 16] memEq with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "mini x86 silo_secret_equal(eq)" eEq 1
+  checkSecretRegsZeroed "mini x86 silo_secret_equal(eq)" reEq
+  let memNe := writeBytesAt (writeBytesAt (fun _ => 0#8) (objA + 24#64) d1) (objB + 24#64) d2
+  let (eNe, reNe, _, seNe) ← match runFuncOnX86 eqX86 #[objA.toNat.toUInt64, objB.toNat.toUInt64, 16] memNe with
+    | .ok r => pure r | .error e => throw <| IO.userError e
+  assertEq "mini x86 silo_secret_equal(ne)" eNe 0
+  checkSecretRegsZeroed "mini x86 silo_secret_equal(ne)" reNe
+  if seEq != seNe then throw <| IO.userError s!"TIMING LEAK in mini silo_secret_equal: {seEq} vs {seNe}"
+
+  -- Compile Mini/Secret on ARM64 DeepMind + formal simulation
+  let mut secArm : Array EmittedArmFunc := #[]
+  for f in secMod.funcs do
+    let ef ← unwrapArm (compileArmFunc f)
+    secArm := secArm.push ef
+  let seArm0 ← unwrapArm (linkArmForSim #[] secArm)
+  let (as0, ar0, _, ast0) ← unwrapArm (callSymOnArm64 seArm0 "silo_secret_select" #[0xAB00, 0x1111, 0x2222])
+  assertEq "mini arm64 silo_secret_select(0)" as0 0x2222
+  checkArmSecretRegsZeroed "mini arm64 silo_secret_select(0)" ar0
+  let (as1, ar1, _, ast1) ← unwrapArm (callSymOnArm64 seArm0 "silo_secret_select" #[0xAB01, 0x1111, 0x2222])
+  assertEq "mini arm64 silo_secret_select(1)" as1 0x1111
+  checkArmSecretRegsZeroed "mini arm64 silo_secret_select(1)" ar1
+  if ast0 != ast1 then throw <| IO.userError s!"ARM64 TIMING LEAK in mini silo_secret_select: {ast0} vs {ast1}"
+  let seArmEq := { seArm0 with mem := LeanSilicon.Verify.Arm64Sim.fmWriteBytes (LeanSilicon.Verify.Arm64Sim.fmWriteBytes seArm0.mem (0x600000 + 24) d1) (0x601000 + 24) d1 }
+  let (aeEq, areEq, _, aseEq) ← unwrapArm (callSymOnArm64 seArmEq "silo_secret_equal" #[0x600000, 0x601000, 16])
+  assertEq "mini arm64 silo_secret_equal(eq)" aeEq 1
+  checkArmSecretRegsZeroed "mini arm64 silo_secret_equal(eq)" areEq
+  let seArmNe := { seArm0 with mem := LeanSilicon.Verify.Arm64Sim.fmWriteBytes (LeanSilicon.Verify.Arm64Sim.fmWriteBytes seArm0.mem (0x600000 + 24) d1) (0x601000 + 24) d2 }
+  let (aeNe, areNe, _, aseNe) ← unwrapArm (callSymOnArm64 seArmNe "silo_secret_equal" #[0x600000, 0x601000, 16])
+  assertEq "mini arm64 silo_secret_equal(ne)" aeNe 0
+  checkArmSecretRegsZeroed "mini arm64 silo_secret_equal(ne)" areNe
+  if aseEq != aseNe then throw <| IO.userError s!"ARM64 TIMING LEAK in mini silo_secret_equal: {aseEq} vs {aseNe}"
+
+  -- 2. Verify LowIR.Check rejects a secret Mini function containing a `.branch`
+  let leakyMiniJson :=
+    "{\"source\":\"Mini/Bad.lean\",\"secret\":true,\"globals\":[],\"arrays\":[],\"others\":[]," ++
+    "\"functions\":[{\"name\":\"bad_br\",\"parameters\":[\"x\"],\"seen\":{\"result\":\"uint64_t\",\"parameters\":[\"uint64_t\"]}," ++
+    "\"body\":[{\"k\":\"branch\",\"cond\":{\"k\":\"var\",\"name\":\"x\"},\"yes\":[{\"k\":\"give\",\"val\":{\"k\":\"lit\",\"v\":\"1\"}}],\"no\":[{\"k\":\"give\",\"val\":{\"k\":\"lit\",\"v\":\"0\"}}]}]}]}"
+  let leakyMiniMod ← match compileMiniJsonToLowIR leakyMiniJson true with
+    | .ok m => pure m | .error e => throw <| IO.userError e
+  if (checkModule leakyMiniMod).isEmpty then
+    throw <| IO.userError "FAIL: LowIR.Check did not reject .branch in secret Mini function!"
+
+  -- 3. Verify generic MiniLower `.outside` intrinsics (cstr, stack_alloc, extern_addr, call, hw_*, trap, global-addr call)
+  let intrJson :=
+    "{\"source\":\"Mini/IntrTest.lean\",\"secret\":false,\"globals\":[\"g_sz\"],\"arrays\":[],\"others\":[]," ++
+    "\"functions\":[" ++
+      "{\"name\":\"intr_test\",\"parameters\":[\"fn\",\"arg\"],\"seen\":{\"result\":\"uint64_t\",\"parameters\":[\"void *\",\"uint64_t\"]}," ++
+       "\"body\":[" ++
+         "{\"k\":\"outside\",\"res\":\"s\",\"c\":\"mini_cstr(\\\"hello\\\")\"}," ++
+         "{\"k\":\"outside\",\"res\":\"buf\",\"c\":\"mini_stack_alloc(24)\"}," ++
+         "{\"k\":\"outside\",\"res\":\"ea\",\"c\":\"mini_extern_addr(ext_sym)\"}," ++
+         "{\"k\":\"outside\",\"res\":\"hr\",\"c\":\"mini_hw_has_rdrand()\"}," ++
+         "{\"k\":\"outside\",\"res\":\"cf\",\"c\":\"mini_hw_rdrand_try(buf)\"}," ++
+         "{\"k\":\"outside\",\"res\":\"tk\",\"c\":\"mini_hw_ticks()\"}," ++
+         "{\"k\":\"outside\",\"res\":null,\"c\":\"mini_hw_pause()\"}," ++
+         "{\"k\":\"outside\",\"res\":\"gv\",\"c\":\"custom_heap((size_t *)&g_sz)\"}," ++
+         "{\"k\":\"outside\",\"res\":\"cr\",\"c\":\"mini_call(fn, arg, s)\"}," ++
+         "{\"k\":\"give\",\"val\":{\"k\":\"op\",\"o\":\"add\",\"a\":{\"k\":\"var\",\"name\":\"cr\"},\"b\":{\"k\":\"var\",\"name\":\"tk\"}}}]}" ++
+    "]}"
+  let intrMod ← match compileMiniJsonToLowIR intrJson false with
+    | .ok m => pure m | .error e => throw <| IO.userError s!"MiniLower(Intr) failed: {e}"
+  let intrErrs := checkModule intrMod
+  if !intrErrs.isEmpty then
+    throw <| IO.userError s!"LowIR.Check(Mini/Intr) failed: {intrErrs.map toString}"
+  let mut intrX86 : Array EmittedFunc := #[]
+  for f in intrMod.funcs do
+    let ef ← match compileFunc f with
+      | .ok e => pure e | .error e => throw <| IO.userError s!"MiniLower(Intr) x86 failed: {e}"
+    let _ ← match checkEncodeRoundTrip ef with
+      | .ok n => pure n | .error e => throw <| IO.userError s!"MiniLower(Intr) roundtrip failed: {e}"
+    intrX86 := intrX86.push ef
+  let intrObjSplit := emitObject intrMod.globals intrX86 false true
+  let intrObjMono  := emitObject intrMod.globals intrX86 false false
+  -- Verify ELF64 e_shnum (offset 60, uint16 LE): split has per-func + per-str + per-global sections
+  let readU16LE (ba : ByteArray) (off : Nat) : Nat :=
+    (ba.get! off).toNat ||| ((ba.get! (off + 1)).toNat <<< 8)
+  let shSplit := readU16LE intrObjSplit 60
+  let shMono  := readU16LE intrObjMono 60
+  if shSplit < shMono then
+    throw <| IO.userError s!"ELF64 functionSections check failed: split shnum={shSplit} < mono shnum={shMono}"
+
+  -- 4. Verify generic target-independent MiniRt on x86-64 (Rattle round-trip!) & ARM64 (ELF64 split/mono + Mach-O64)
+  let rtMod := miniRtModule true true
+  let rtExcl := miniRtModule false true #["lean_mark_persistent", "lean_st_ref_get"]
+  if rtExcl.funcs.any (fun f => f.symbol == "lean_mark_persistent" || f.symbol == "lean_st_ref_get") then
+    throw <| IO.userError "miniRtModule --exclude failed to filter excluded symbols"
+  if !rtExcl.funcs.any (fun f => f.symbol == "rt_malloc") || !rtExcl.funcs.any (fun f => f.symbol == "rt_free") then
+    throw <| IO.userError "miniRtModule --allocator libc missing rt_malloc/rt_free"
+  let rtErrs := checkModule rtMod
+  if !rtErrs.isEmpty then
+    throw <| IO.userError s!"LowIR.Check(MiniRt) failed: {rtErrs.map toString}"
+  let mut rtX86Emitted : Array EmittedFunc := #[]
+  for f in rtMod.funcs do
+    let ef ← match compileFunc f with
+      | .ok e => pure e | .error e => throw <| IO.userError s!"MiniRt x86 compile({f.name}) failed: {e}"
+    let _ ← match checkEncodeRoundTrip ef with
+      | .ok n => pure n | .error e => throw <| IO.userError s!"MiniRt x86 roundtrip({f.name}) failed: {e}"
+    rtX86Emitted := rtX86Emitted.push ef
+  let rtX86Obj := emitObject rtMod.globals rtX86Emitted false true
+  let rtX86Mono := emitObject rtMod.globals rtX86Emitted false false
+  if readU16LE rtX86Obj 60 <= readU16LE rtX86Mono 60 then
+    throw <| IO.userError s!"ELF64 x86 functionSections did not split MiniRt sections!"
+
+  let mut rtArmEmitted : Array EmittedArmFunc := #[]
+  for f in rtMod.funcs do
+    let ef ← unwrapArm (compileArmFunc f)
+    rtArmEmitted := rtArmEmitted.push ef
+  let rtArmElf := emitArm64Object rtMod.globals rtArmEmitted false true
+  let rtArmElfMono := emitArm64Object rtMod.globals rtArmEmitted false false
+  if readU16LE rtArmElf 60 <= readU16LE rtArmElfMono 60 then
+    throw <| IO.userError s!"ELF64 arm64 functionSections did not split MiniRt sections!"
+  let rtArmMachO := emitArm64MachO rtMod.globals rtArmEmitted (.macos 14 0)
+  IO.println s!"  [MINI-LOWER] Mini/Secret (x86={seEq} steps, arm64={aseEq} steps — constant-step + reg-zero + CT-gate PASS) + generic .outside intrinsics OK"
+  IO.println s!"  [MINI-RT]    x86_64 ({rtX86Emitted.size} funcs, split={readU16LE rtX86Obj 60} secs / mono={readU16LE rtX86Mono 60} secs, Rattle OK) + arm64 ({rtArmEmitted.size} funcs, ELF64 split={readU16LE rtArmElf 60}/mono={readU16LE rtArmElfMono 60}, Mach-O={rtArmMachO.size} B)"
+
+private def testArm64Suite (env : Environment) : IO Unit := do
+  testArm64Secret env
+  testArm64Boxed env
+  testFloatSuite env
+  testHardwareOps
+  testMiniCompilerAndRt
+
+unsafe def main : IO UInt32 := do
+  IO.println "=== lean-silicon Phase 1: Native x86-64 Verification Suite ==="
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  let env ← importModules #[
+    { module := `LeanSilicon.Test.SecretFixtures },
+    { module := `LeanSilicon.Test.BoxedFixtures },
+    { module := `LeanSilicon.Test.FloatFixtures }
+  ] {} 0 (loadExts := true)
+  let ctEq4Ef   ← compileCheckedEnvDecl env ``LeanSilicon.Test.Fixtures.ctEq4
+  let selBitEf  ← compileCheckedEnvDecl env ``LeanSilicon.Test.Fixtures.selectBit
+  let selMaskEf ← compileCheckedEnvDecl env ``LeanSilicon.Test.Fixtures.selectMask
+  let carryEf   ← compileCheckedEnvDecl env ``LeanSilicon.Test.Fixtures.carryOf
+  let mixEf     ← compileCheckedEnvDecl env ``LeanSilicon.Test.Fixtures.mix64
+  let iterMixEf ← compileCheckedEnvDecl env ``LeanSilicon.Test.Fixtures.iterMix
+  let leakyEf   ← testLeakyGate env
+  simCtEq4 ctEq4Ef
+  simSelectBit selBitEf
+  simSelectMask selMaskEf
+  simCarryOf carryEf
+  simMix64 mixEf
+  simIterMix iterMixEf
+  let wipeEf ← testStackWipe
+  let ctMemEqEf ← testCtMemEq
+
+  IO.FS.createDirAll "build"
+  let cleanFuncs := #[ctEq4Ef, selBitEf, selMaskEf, carryEf, mixEf, iterMixEf, wipeEf, ctMemEqEf]
+  let cleanCount := cleanFuncs.size
+  let cleanObj := emitObject #[] cleanFuncs
+  let cleanSize := cleanObj.size
+  IO.FS.writeBinFile "build/lean_silicon_demo.o" cleanObj
+  let leakyObj := emitObject #[] #[leakyEf]
+  let leakySize := leakyObj.size
+  IO.FS.writeBinFile "build/lean_silicon_leaky.o" leakyObj
+  IO.println s!"  [ELF64]      wrote build/lean_silicon_demo.o ({cleanSize} bytes, {cleanCount} funcs)"
+  IO.println s!"  [ELF64]      wrote build/lean_silicon_leaky.o ({leakySize} bytes, 1 leaky control)"
+  testBoxedModule env
+  testArm64Suite env
+  IO.println "=== ALL PHASE 1 & PHASE 2 (X86-64 + ARM64) IN-PROCESS TESTS PASSED ==="
+  return 0
+
+end LeanSilicon.Test.Main
+
+unsafe def main : IO UInt32 := LeanSilicon.Test.Main.main

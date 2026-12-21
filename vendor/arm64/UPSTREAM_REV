@@ -1,0 +1,3 @@
+repo: https://github.com/google-deepmind/code-verification.git
+subDir: arm64-semantics/{AsmCore,Arm64/Trusted/{Pure,ISA}}
+rev: af5086ea93b3b41e989462d01991333ff78d5553

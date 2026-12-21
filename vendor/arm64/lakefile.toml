@@ -1,0 +1,27 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+# Vendored from google-deepmind/code-verification (`arm64-semantics`) via
+# `scripts/sync-deepmind-arm64.sh`.
+name = "arm64"
+defaultTargets = ["Arm64"]
+leanOptions = { autoImplicit = false, relaxedAutoImplicit = false }
+
+[[lean_lib]]
+name = "AsmCore"
+globs = [
+  "AsmCore.Pure.*",
+  "AsmCore.Pure",
+  "AsmCore.ExecStatus",
+  "AsmCore.Memory",
+]
+
+[[lean_lib]]
+name = "Arm64"
+globs = [
+  "Arm64.Trusted.Pure.*",
+  "Arm64.Trusted.Pure",
+  "Arm64.Trusted.ISA.*",
+  "Arm64.Trusted.ISA",
+  "Arm64.Testing.Harness.SveEncode",
+  "Arm64.Testing.Harness.Encode",
+]

@@ -1,0 +1,27 @@
+name = "lean-silicon"
+defaultTargets = ["LeanSilicon", "lean-silicon", "leand", "lean-silicon-test"]
+
+[[require]]
+name = "x86"
+path = "vendor/x86"
+
+[[require]]
+name = "arm64"
+path = "vendor/arm64"
+
+[[lean_lib]]
+name = "LeanSilicon"
+
+[[lean_exe]]
+name = "lean-silicon"
+root = "LeanSilicon.Main"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "leand"
+root = "LeanSilicon.LeandMain"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "lean-silicon-test"
+root = "LeanSilicon.Test.Main"

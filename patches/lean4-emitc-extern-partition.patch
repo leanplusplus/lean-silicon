@@ -1,0 +1,55 @@
+diff --git a/src/Lean/Compiler/LCNF/EmitC.lean b/src/Lean/Compiler/LCNF/EmitC.lean
+--- a/src/Lean/Compiler/LCNF/EmitC.lean
++++ b/src/Lean/Compiler/LCNF/EmitC.lean
+@@ -270,6 +270,11 @@
+   Optional `.stackLocal` drop and scope-exit epilogue hooks.
+   -/
+   stackHooks : StackEmitHooks := {}
++  /--
++  Declarations compiled by an external native backend (e.g. `lean-silicon`): emit only `extern`
++  prototypes and omit C bodies so intra-module native/Clang fallback links cleanly.
++  -/
++  externOnlyDecls : NameSet := {}
+ 
+ structure State where
+   buf : String := ""
+@@ -934,7 +939,11 @@
+   (← getLocalDecls).forM fun decl => do
+     match getExternNameFor (← getEnv) `c decl.name with
+     | some externName => emitExternDecl decl.toSignature externName
+-    | none => emitFnDecl decl false
++    | none =>
++      if (← read).externOnlyDecls.contains decl.name then
++        emitFnDeclStandard decl.toSignature true
++      else
++        emitFnDecl decl false
+ where
+   emitExternDecl (sig : Signature .impure) (externName : String) : EmitM Unit := do
+     let env ← getEnv
+@@ -1965,6 +1974,7 @@
+   (← getLocalDecls).forM go
+ where
+   go (decl : Decl .impure) : EmitM Unit := do
++    if (← read).externOnlyDecls.contains decl.name then return
+     let decl ← decl.internalize (uniqueIdents := true)
+     try
+       emitDecl decl
+@@ -2180,7 +2190,8 @@
+ 
+ public def emitCWithManifestForDecls (modName : Name) (decls : Array Name)
+     (emitManifest : Bool := false) (emitIfNonEmpty : Bool := false)
+-    (stackHooks : StackEmitHooks := {}) :
++    (stackHooks : StackEmitHooks := {})
++    (externOnlyDecls : NameSet := {}) :
+     CoreM (String × Option String) := do
+   let (localDecls, otherModuleDecls) ← collectUsedDecls decls
+   let env ← getEnv
+@@ -2188,7 +2199,7 @@
+   let localDecls := localDecls.qsort fun l r => indexMap[l.name]! < indexMap[r.name]!
+   let (_, { buf, secretManifestSymbols, .. }) ←
+     main
+-      |>.run { localDecls, otherModuleDecls, modName, emitManifest, emitIfNonEmpty, stackHooks }
++      |>.run { localDecls, otherModuleDecls, modName, emitManifest, emitIfNonEmpty, stackHooks, externOnlyDecls }
+       |>.run {}
+       |>.run (phase := .impure)
+   let manifest? :=

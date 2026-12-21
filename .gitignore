@@ -1,0 +1,7 @@
+.lake/
+build/
+*.o
+*.elf
+*.bin
+*.bzImage
+.DS_Store

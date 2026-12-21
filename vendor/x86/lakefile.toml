@@ -1,0 +1,10 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+# Vendored from anthropics/rattle (`x86-model/x86/lean`) via `scripts/sync-rattle-x86.sh`.
+name = "x86"
+defaultTargets = ["X86"]
+leanOptions = { autoImplicit = false }
+
+[[lean_lib]]
+name = "X86"
+globs = ["X86"]

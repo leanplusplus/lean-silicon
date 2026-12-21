@@ -1,0 +1,196 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Native Apple Silicon macOS test harness linking lean-silicon zero-Clang ARM64 Mach-O .o files
+   directly against the real production Lean 4 runtime (`libleanshared.dylib`). */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* Real Lean 4 runtime entrypoints from libleanshared.dylib */
+extern void lean_initialize_runtime_module(void);
+extern void lean_dec_ref_cold(void *o);
+
+static inline void rt_dec(void *o) {
+  if (((uintptr_t)o & 1u) != 0 || o == NULL) return;
+  int32_t *rc = (int32_t *)o;
+  if (*rc > 1) { (*rc)--; return; }
+  if (*rc != 0) lean_dec_ref_cold(o);
+}
+
+/* Secret & scalar functions emitted natively by lean-silicon ARM64 backend (Mach-O .o) */
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_ctEq4(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t b0, uint64_t b1, uint64_t b2, uint64_t b3);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_selectBit(
+    uint64_t b, uint64_t x, uint64_t y);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_selectMask(
+    uint64_t m, uint64_t x, uint64_t y);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_carryOf(
+    uint64_t a, uint64_t b, uint64_t s);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_mix64(
+    uint64_t a, uint64_t b, uint64_t c);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_iterMix(
+    uint64_t acc, uint64_t count);
+extern uint64_t silicon_secret_stack_wipe(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+extern uint64_t silicon_ct_mem_eq(const uint8_t *a, const uint8_t *b, uint64_t n);
+
+/* General boxed Lean 4 module emitted natively by lean-silicon ARM64 backend (Mach-O .o) */
+extern void *initialize_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures(uint8_t builtin);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testListFbip(uint64_t n);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testTree(uint64_t n);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testClosures(uint64_t n);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testBoxedOption(uint64_t a, uint64_t b);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testNatOps(uint64_t a, uint64_t b);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testArrayOps(uint64_t n);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testStringOps(uint64_t flag);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testByteArray(uint64_t n);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testGlobalsFn(uint64_t x);
+extern void *lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_ioCompute(void *tagged_n);
+
+/* Float / Float32 / FloatArray module emitted natively by lean-silicon ARM64 backend */
+extern void *initialize_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures(uint8_t builtin);
+extern double lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f64Arith(double a, double b, double c);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f64CmpMask(double a, double b);
+extern float lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f32RoundTrip(float a, float b);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_u64HighBitToF64Bits(uint64_t x);
+extern double lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_testMixAndCallCrossing(
+    uint64_t a, double x, uint64_t b, double y);
+extern double lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_vec2NormSq(double x, double y);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_testFloatArrayDot(uint64_t n);
+
+static int failures = 0;
+
+static void check_eq(const char *name, uint64_t got, uint64_t expected) {
+  if (got == expected) {
+    printf("  [APPLE-SILICON-PASS] %-28s = 0x%016llx (%llu)\n",
+           name, (unsigned long long)got, (unsigned long long)got);
+  } else {
+    fprintf(stderr, "  [APPLE-SILICON-FAIL] %s: got 0x%016llx, expected 0x%016llx\n",
+            name, (unsigned long long)got, (unsigned long long)expected);
+    failures++;
+  }
+}
+
+int main(void) {
+  printf("=== lean-silicon Native Apple Silicon ARM64 + Real libleanshared.dylib Test ===\n");
+  lean_initialize_runtime_module();
+
+  /* 1. Secret & scalar kernels */
+  check_eq("ctEq4(equal)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_ctEq4(
+      0xdeadbeefcafebabeULL, 0x0123456789abcdefULL, 0xffffffffffffffffULL, 42ULL,
+      0xdeadbeefcafebabeULL, 0x0123456789abcdefULL, 0xffffffffffffffffULL, 42ULL),
+    1ULL);
+  check_eq("ctEq4(diff_arg7)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_ctEq4(
+      0xdeadbeefcafebabeULL, 0x0123456789abcdefULL, 0xffffffffffffffffULL, 42ULL,
+      0xdeadbeefcafebabeULL, 0x0123456789abcdefULL, 0xffffffffffffffffULL, 43ULL),
+    0ULL);
+  check_eq("selectBit(1)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_selectBit(1ULL, 0x1111ULL, 0x2222ULL), 0x1111ULL);
+  check_eq("selectMask(0)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_selectMask(0ULL, 0xaaaaULL, 0xbbbbULL), 0xbbbbULL);
+  check_eq("carryOf(overflow)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_carryOf(0xffffffffffffffffULL, 1ULL, 0ULL), 1ULL);
+  {
+    uint64_t x = (1ULL + 2ULL) * 0x9e3779b97f4a7c15ULL;
+    uint64_t y = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    check_eq("mix64(1,2,3)",
+      lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_mix64(1ULL, 2ULL, 3ULL), y ^ 3ULL);
+  }
+  {
+    uint64_t ref = 0xcbf29ce484222325ULL;
+    for (uint64_t c = 16; c > 0; c--) ref = (ref ^ c) * 0x100000001b3ULL;
+    check_eq("iterMix(16)",
+      lp_lean_x2dsilicon_LeanSilicon_Test_Fixtures_iterMix(0xcbf29ce484222325ULL, 16ULL), ref);
+  }
+  check_eq("silicon_secret_stack_wipe",
+    silicon_secret_stack_wipe(
+      0x1111222233334444ULL, 0x5555666677778888ULL,
+      0x9999aaaabbbbccccULL, 0xddddeeeeffff0001ULL),
+    0x1111222233334444ULL ^ 0x5555666677778888ULL ^
+    0x9999aaaabbbbccccULL ^ 0xddddeeeeffff0001ULL);
+  {
+    static const uint8_t b1[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    static const uint8_t b2[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,99};
+    check_eq("silicon_ct_mem_eq(eq)", silicon_ct_mem_eq(b1, b1, 16), 1ULL);
+    check_eq("silicon_ct_mem_eq(ne)", silicon_ct_mem_eq(b1, b2, 16), 0ULL);
+  }
+
+  /* 2. General boxed Lean 4 linked directly against real libleanshared.dylib! */
+  printf("--- General Boxed Lean 4 on Real libleanshared.dylib ---\n");
+  {
+    void *init_res = initialize_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures(1);
+    check_eq("initialize_BoxedFixtures.tag", ((const uint8_t *)init_res)[7], 0ULL);
+    rt_dec(init_res);
+  }
+  check_eq("testListFbip(25)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testListFbip(25ULL), 325ULL);
+  check_eq("testListFbip(200)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testListFbip(200ULL), 20100ULL);
+  check_eq("testTree(15)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testTree(15ULL), 105ULL);
+  check_eq("testTree(100)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testTree(100ULL), 4950ULL);
+  check_eq("testClosures(10)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testClosures(10ULL), 346ULL);
+  check_eq("testBoxedOption(100,0)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testBoxedOption(100ULL, 0ULL),
+    0xffffffffffffffffULL);
+  check_eq("testBoxedOption(12345,67)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testBoxedOption(12345ULL, 67ULL),
+    184017ULL);
+  check_eq("testNatOps(100,7)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testNatOps(100ULL, 7ULL), 997ULL);
+  check_eq("testNatOps(42,42)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testNatOps(42ULL, 42ULL), 2001ULL);
+  check_eq("testArrayOps(12)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testArrayOps(12ULL), 5121056ULL);
+  check_eq("testStringOps(0)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testStringOps(0ULL), 20202ULL);
+  check_eq("testStringOps(1)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testStringOps(1ULL), 20200ULL);
+  check_eq("testByteArray(32)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testByteArray(32ULL), 3536ULL);
+  check_eq("testGlobalsFn(100)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testGlobalsFn(100ULL), 185ULL);
+  {
+    void *tagged10 = (void *)(uintptr_t)((10ULL << 1) | 1ULL);
+    void *io_res = lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_ioCompute(tagged10);
+    uint8_t io_tag = ((const uint8_t *)io_res)[7];
+    uint64_t io_val = *(const uint64_t *)((const uint8_t *)io_res + 8);
+    check_eq("ioCompute(10).tag", io_tag, 0ULL);
+    check_eq("ioCompute(10).val", io_val >> 1, 115ULL);
+    rt_dec(io_res);
+  }
+
+  /* 3. Float / Float32 / FloatArray native Apple Silicon ARM64 + real libleanshared.dylib */
+  printf("--- Float / Float32 / FloatArray on Real Apple Silicon + libleanshared.dylib ---\n");
+  {
+    void *init_f = initialize_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures(1);
+    check_eq("initialize_FloatFixtures.tag", ((const uint8_t *)init_f)[7], 0ULL);
+    rt_dec(init_f);
+    double r_arith = lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f64Arith(3.5, 2.0, 4.0);
+    double exp_arith = 8.5; /* sqrt((5.5)*4 - 1.75) + 4 = sqrt(20.25) + 4 = 4.5 + 4 = 8.5 */
+    check_eq("f64Arith(3.5,2.0,4.0)==8.5", r_arith == exp_arith ? 1ULL : 0ULL, 1ULL);
+    check_eq("f64CmpMask(NaN,1.0)",
+      lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f64CmpMask(__builtin_nan(""), 1.0), 8ULL);
+    float r_f32 = lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f32RoundTrip(1.25f, 2.5f);
+    /* s = 3.75, d = 3.75 * 2.5 = 9.375, (9.375 - 1.25) / 2.5 = 8.125 / 2.5 = 3.25 */
+    check_eq("f32RoundTrip(1.25,2.5)==3.25f", r_f32 == 3.25f ? 1ULL : 0ULL, 1ULL);
+    double r_mix = lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_testMixAndCallCrossing(3ULL, 2.5, 7ULL, 4.25);
+    /* r1 = 2.5*3 + 4.25*7 = 37.25; r2 = 4.25*7 + 2.5*3 = 37.25; 74.5 + 2.5 - 4.25 = 72.75 */
+    check_eq("testMixAndCallCrossing==72.75", r_mix == 72.75 ? 1ULL : 0ULL, 1ULL);
+    double r_vec = lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_vec2NormSq(3.0, 4.0);
+    check_eq("vec2NormSq(3,4)==25.0", r_vec == 25.0 ? 1ULL : 0ULL, 1ULL);
+    check_eq("testFloatArrayDot(10)==770",
+      lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_testFloatArrayDot(10ULL), 770ULL);
+  }
+
+  if (failures == 0) {
+    printf("=== ALL APPLE SILICON ARM64 + REAL libleanshared.dylib TESTS PASSED ===\n");
+    return 0;
+  }
+  fprintf(stderr, "=== APPLE SILICON ARM64 TESTS FAILED (%d) ===\n", failures);
+  return 1;
+}
