@@ -5,17 +5,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-BINCHECK="${LEAN_BINCHECK:-}"
-if [ -z "$BINCHECK" ]; then
-  for cand in \
-    "$HOME/.gemini/antigravity/scratch/lean-bincheck-rattle-x86/.lake/build/bin/lean-bincheck" \
-    "$HOME/.elan/toolchains/lean4-stack-v4/bin/lean-bincheck"; do
-    if [ -x "$cand" ]; then
-      BINCHECK="$cand"
-      break
-    fi
-  done
-fi
+# the lean-bincheck of the toolchain lean-toolchain names (leanplusplus/lean4 ships it), unless LEAN_BINCHECK says
+BINCHECK="${LEAN_BINCHECK:-$(lake env lean --print-prefix 2>/dev/null)/bin/lean-bincheck}"
 
 if [ -z "$BINCHECK" ] || [ ! -x "$BINCHECK" ]; then
   echo "ERROR: lean-bincheck binary not found (set LEAN_BINCHECK=/path/to/lean-bincheck)" >&2
