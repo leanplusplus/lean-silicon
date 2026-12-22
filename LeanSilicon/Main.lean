@@ -126,7 +126,7 @@ unsafe def compileModuleDecls (opts : CliOpts) (modStr : String) (outObjPath : S
   initSearchPath (← findSysroot)
   enableInitializersExecution
   let modName := parseName modStr
-  let env ← importModules #[{ module := modName }] {} 0 (loadExts := true)
+  let env ← importModules #[{ module := modName, importAll := true }] {} 0 (loadExts := true)
   if wholeModule then
     let targetDecls := declStrs.toArray.map parseName
     let lowMod ← runCore env do

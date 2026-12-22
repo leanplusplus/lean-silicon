@@ -949,7 +949,314 @@ private def miniObjectFuncs : Array Func := #[
     let ltSz ← bin .ult sz1 sz2
     let gtSz ← bin .ugt sz1 sz2
     let nonLt ← sel gtSz (← k 2) (← k 1)
-    retV (← sel ltSz (← k 0) nonLt)
+    retV (← sel ltSz (← k 0) nonLt),
+
+  -- Panic & runtime module initialization hooks (delegate to platform `rt_stop`)
+  mkFunc "lean_internal_panic_overflow" 0 true fun _ => do
+    callV "rt_stop" #[← cstr "overflow"]
+    push (.trap "overflow")
+    retNone,
+
+  mkFunc "lean_internal_panic_out_of_memory" 0 true fun _ => do
+    callV "rt_stop" #[← cstr "out of memory"]
+    push (.trap "oom")
+    retNone,
+
+  mkFunc "lean_internal_panic_unreachable" 0 true fun _ => do
+    callV "rt_stop" #[← cstr "unreachable"]
+    push (.trap "unreachable")
+    retNone,
+
+  mkFunc "lean_initialize_runtime_module" 0 true fun _ => do
+    retNone,
+
+  -- Iterative zero-allocation object drop (`lean_dec_ref_cold`):
+  -- Pending objects with rc == 1 are linked through the low 48 bits of their header (`m_rc` + `m_cs_sz`),
+  -- preserving `m_other` (byte 6) and `m_tag` (byte 7) and sign-extending bit 47 on pop for canonical pointers.
+  mkFunc "__mini_rt_dec_child" 2 false fun p => do
+    let y := p[0]!; let todoAddr := p[1]!
+    ifDo (← bin .eq y (← k 0)) do retNone
+    ifDo (← bin .ne (← bin .and y (← k 1)) (← k 0)) do retNone
+    let rcRaw ← ld .w32 y 0
+    let rc ← un (.sext .w32) rcRaw
+    ifDo (← bin .sle rc (← k 0)) do retNone
+    ifDo (← bin .sgt rc (← k 1)) do
+      st .w32 y 0 (← bin .sub rcRaw (← k 1))
+      retNone
+    let curTodo ← ld .w64 todoAddr 0
+    let hdr ← ld .w64 y 0
+    let hi ← bin .and hdr (← k 0xFFFF000000000000)
+    let lo ← bin .and curTodo (← k 0x0000FFFFFFFFFFFF)
+    st .w64 y 0 (← bin .or hi lo)
+    st .w64 todoAddr 0 y
+    retNone,
+
+  mkFunc "lean_dec_ref_cold" 1 true fun p => do
+    let o0 := p[0]!
+    ifDo (← bin .eq o0 (← k 0)) do retNone
+    ifDo (← bin .ne (← bin .and o0 (← k 1)) (← k 0)) do retNone
+    let rcRaw ← ld .w32 o0 0
+    let rc ← un (.sext .w32) rcRaw
+    ifDo (← bin .sle rc (← k 0)) do retNone
+    ifDo (← bin .sgt rc (← k 1)) do
+      st .w32 o0 0 (← bin .sub rcRaw (← k 1))
+      retNone
+    let todoSlot ← allocSlot 8 8
+    let todoAddr ← slotAddr todoSlot
+    st .w64 todoAddr 0 (← k 0)
+    let _ ← loop1 o0 (fun cur => do bin .ne cur (← k 0)) fun cur => do
+      let tag ← ld .w8 cur 7
+      ifElseVoid (← bin .ule tag (← k 243))
+        (do
+          let n ← ld .w8 cur 6
+          let base ← bin .add cur (← k 8)
+          let _ ← loop1 (← k 0) (fun i => bin .ult i n) fun i => do
+            let child ← ld .w64 (← bin .add base (← bin .shl i (← k 3))) 0
+            callV "__mini_rt_dec_child" #[child, todoAddr]
+            bin .add i (← k 1)
+          pure ())
+        (do
+          ifElseVoid (← bin .eq tag (← k 245))
+            (do
+              let n ← ld .w16 cur 18
+              let base ← bin .add cur (← k 24)
+              let _ ← loop1 (← k 0) (fun i => bin .ult i n) fun i => do
+                let child ← ld .w64 (← bin .add base (← bin .shl i (← k 3))) 0
+                callV "__mini_rt_dec_child" #[child, todoAddr]
+                bin .add i (← k 1)
+              pure ())
+            (do
+              ifElseVoid (← bin .eq tag (← k 246))
+                (do
+                  let n ← ld .w64 cur 8
+                  let base ← bin .add cur (← k 24)
+                  let _ ← loop1 (← k 0) (fun i => bin .ult i n) fun i => do
+                    let child ← ld .w64 (← bin .add base (← bin .shl i (← k 3))) 0
+                    callV "__mini_rt_dec_child" #[child, todoAddr]
+                    bin .add i (← k 1)
+                  pure ())
+                (do
+                  ifElseVoid (← bin .eq tag (← k 251))
+                    (do
+                      let val ← ld .w64 cur 8
+                      let clos ← ld .w64 cur 16
+                      callV "__mini_rt_dec_child" #[val, todoAddr]
+                      callV "__mini_rt_dec_child" #[clos, todoAddr])
+                    (do
+                      ifDo (← bin .eq tag (← k 253)) do
+                        let val ← ld .w64 cur 8
+                        callV "__mini_rt_dec_child" #[val, todoAddr]))))
+      callV "lean_free_object" #[cur]
+      let next ← ld .w64 todoAddr 0
+      ifDo (← bin .ne next (← k 0)) do
+        let nhdr ← ld .w64 next 0
+        let shifted ← bin .shl nhdr (← k 16)
+        let nextTodo ← bin .ashr shifted (← k 16)
+        st .w64 todoAddr 0 nextTodo
+      pure next
+    retNone,
+
+  -- ByteArray COW growth & mutation helpers
+  mkFunc "__mini_rt_alloc_grown_sarr" 3 false fun p => do
+    let a := p[0]!; let need := p[1]!; let exact := p[2]!
+    let rc ← ld .w32 a 0
+    let cap ← ld .w64 a 16
+    let canReuse ← bin .and (← bin .eq rc (← k 1)) (← bin .uge cap need)
+    ifDo canReuse do retV a
+    let exactByte ← bin .and exact (← k 0xFF)
+    let newCap ← ifElse (← bin .ne exactByte (← k 0)) (pure need) do
+      let needPlus8 ← emitCheckedAdd need (← k 8)
+      let halfMax ← k 0x7FFFFFFFFFFFFFFF
+      let doubled ← ifElse (← bin .ule cap halfMax) (bin .shl cap (← k 1)) (k 0xFFFFFFFFFFFFFFFF)
+      sel (← bin .ugt doubled need) doubled needPlus8
+    let sz ← ld .w64 a 8
+    let r ← callR "lean_alloc_sarray" #[← k 1, sz, newCap]
+    ifDo (← bin .ugt sz (← k 0)) do
+      callV "memcpy" #[← bin .add r (← k 24), ← bin .add a (← k 24), sz]
+    retV r,
+
+  mkFunc "lean_byte_array_push" 2 true fun p => do
+    let a := p[0]!; let b := p[1]!
+    let sz ← ld .w64 a 8
+    let need ← emitCheckedAdd sz (← k 1)
+    let r ← callR "__mini_rt_alloc_grown_sarr" #[a, need, ← k 0]
+    st .w8 (← bin .add (← bin .add r (← k 24)) sz) 0 b
+    st .w64 r 8 need
+    ifDo (← bin .ne r a) do callV "lean_dec_ref_cold" #[a]
+    retV r,
+
+  -- `src` is borrowed, `dst` is owned (matches `lean.h`).
+  mkFunc "lean_byte_array_copy_slice" 6 true fun p => do
+    let src := p[0]!; let oso := p[1]!; let dst := p[2]!
+    let odo := p[3]!; let olen := p[4]!; let exact := p[5]!
+    let maxSat ← k 0x7FFFFFFFFFFFFFFF
+    let unboxSat (o : VReg) : BuildM VReg := do
+      let isSc ← bin .ne (← bin .and o (← k 1)) (← k 0)
+      sel isSc (← bin .lshr o (← k 1)) maxSat
+    let so ← unboxSat oso
+    let dn0 ← unboxSat odo
+    let len0 ← unboxSat olen
+    let sSize ← ld .w64 src 8
+    let dSize ← ld .w64 dst 8
+    let oob ← bin .or (← bin .uge so sSize) (← bin .eq len0 (← k 0))
+    ifDo oob do retV dst
+    let avail ← bin .sub sSize so
+    let len ← sel (← bin .ugt len0 avail) avail len0
+    let dn ← sel (← bin .ugt dn0 dSize) dSize dn0
+    let dnEnd ← emitCheckedAdd dn len
+    let endSz ← sel (← bin .ugt dnEnd dSize) dnEnd dSize
+    let r ← callR "__mini_rt_alloc_grown_sarr" #[dst, endSz, ← bin .and exact (← k 0xFF)]
+    let sData ← bin .add (← bin .add src (← k 24)) so
+    let rData ← bin .add (← bin .add r (← k 24)) dn
+    let isBack ← bin .and (← bin .eq r src) (← bin .ugt dn so)
+    ifElseVoid isBack
+      (do
+        let _ ← loop1 len (fun i => do bin .ugt i (← k 0)) fun i => do
+          let i1 ← bin .sub i (← k 1)
+          let byte ← ld .w8 (← bin .add sData i1) 0
+          st .w8 (← bin .add rData i1) 0 byte
+          pure i1
+        pure ())
+      (do
+        let _ ← loop1 (← k 0) (fun i => bin .ult i len) fun i => do
+          let byte ← ld .w8 (← bin .add sData i) 0
+          st .w8 (← bin .add rData i) 0 byte
+          bin .add i (← k 1)
+        pure ())
+    st .w64 r 8 endSz
+    ifDo (← bin .ne r dst) do callV "lean_dec_ref_cold" #[dst]
+    retV r,
+
+  -- String allocation, equality, UTF-8 conversion, append, and List Char construction
+  mkFunc "__mini_rt_alloc_str" 2 false fun p => do
+    let bytes := p[0]!; let cap := p[1]!
+    let total ← emitCheckedAdd (← k 32) cap
+    let s ← callR "lean_alloc_object" #[total]
+    st .w32 s 0 (← k 1)
+    st .w8 s 6 (← k 0)
+    st .w8 s 7 (← k 249) -- LeanString
+    st .w64 s 8 bytes
+    st .w64 s 16 cap
+    st .w64 s 24 (← k 0)
+    retV s,
+
+  mkFunc "lean_mk_string_unchecked" 3 true fun p => do
+    let src := p[0]!; let sz := p[1]!; let len := p[2]!
+    let sz1 ← emitCheckedAdd sz (← k 1)
+    let s ← callR "__mini_rt_alloc_str" #[sz1, sz1]
+    st .w64 s 24 len
+    ifDo (← bin .ugt sz (← k 0)) do
+      callV "memcpy" #[← bin .add s (← k 32), src, sz]
+    st .w8 (← bin .add (← bin .add s (← k 32)) sz) 0 (← k 0)
+    retV s,
+
+  mkFunc "lean_string_eq_cold" 2 true fun p => do
+    let a := p[0]!; let b := p[1]!
+    let szA ← ld .w64 a 8
+    let szB ← ld .w64 b 8
+    ifDo (← bin .ne szA szB) do retV (← k 0)
+    let r ← un (.sext .w32) (← callR "memcmp" #[← bin .add a (← k 32), ← bin .add b (← k 32), szA])
+    retV (← bin .eq r (← k 0)),
+
+  mkFunc "lean_sarray_eq_cold" 2 true fun p => do
+    let a := p[0]!; let b := p[1]!
+    let szA ← ld .w64 a 8
+    let szB ← ld .w64 b 8
+    ifDo (← bin .ne szA szB) do retV (← k 0)
+    let r ← un (.sext .w32) (← callR "memcmp" #[← bin .add a (← k 24), ← bin .add b (← k 24), szA])
+    retV (← bin .eq r (← k 0)),
+
+  mkFunc "lean_string_to_utf8" 1 true fun p => do
+    let o := p[0]!
+    let sz ← ld .w64 o 8
+    let n ← ifElse (← bin .ugt sz (← k 0)) (bin .sub sz (← k 1)) (k 0)
+    let r ← callR "lean_alloc_sarray" #[← k 1, n, n]
+    ifDo (← bin .ugt n (← k 0)) do
+      callV "memcpy" #[← bin .add r (← k 24), ← bin .add o (← k 32), n]
+    callV "lean_dec_ref_cold" #[o]
+    retV r,
+
+  -- `o` is owned, `p` is borrowed (matches `lean.h`); safe for in-place and reallocating self-append.
+  mkFunc "lean_string_append" 2 true fun p => do
+    let o := p[0]!; let rhs := p[1]!
+    let szB ← ld .w64 rhs 8
+    ifDo (← bin .ule szB (← k 1)) do retV o
+    let szA ← ld .w64 o 8
+    let saBytes ← ifElse (← bin .ugt szA (← k 0)) (bin .sub szA (← k 1)) (k 0)
+    let sbBytes ← bin .sub szB (← k 1)
+    let sum ← emitCheckedAdd saBytes sbBytes
+    let n ← emitCheckedAdd sum (← k 1)
+    let la ← ld .w64 o 24
+    let lb ← ld .w64 rhs 24
+    let rcA ← ld .w32 o 0
+    let capA ← ld .w64 o 16
+    let canReuse ← bin .and (← bin .eq rcA (← k 1)) (← bin .uge capA n)
+    let r ← ifElse canReuse (pure o) do
+      let halfMax ← k 0x7FFFFFFFFFFFFFFF
+      let newCap ← ifElse (← bin .ule n halfMax) (bin .shl n (← k 1)) (pure n)
+      let nr ← callR "__mini_rt_alloc_str" #[n, newCap]
+      ifDo (← bin .ugt saBytes (← k 0)) do
+        callV "memcpy" #[← bin .add nr (← k 32), ← bin .add o (← k 32), saBytes]
+      pure nr
+    let dstP ← bin .add (← bin .add r (← k 32)) saBytes
+    let srcP ← bin .add rhs (← k 32)
+    let _ ← loop1 (← k 0) (fun i => bin .ult i sbBytes) fun i => do
+      let byte ← ld .w8 (← bin .add srcP i) 0
+      st .w8 (← bin .add dstP i) 0 byte
+      bin .add i (← k 1)
+    st .w8 (← bin .add (← bin .add r (← k 32)) sum) 0 (← k 0)
+    st .w64 r 8 n
+    st .w64 r 24 (← bin .add la lb)
+    ifDo (← bin .ne r o) do callV "lean_dec_ref_cold" #[o]
+    retV r,
+
+  -- `cs` (`List Char`) is consumed (matches `lean.h`).
+  mkFunc "lean_string_mk" 1 true fun p => do
+    let cs := p[0]!
+    let (_, nBytes, kChars) ← loop3 cs (← k 0) (← k 0)
+      (fun c _ _ => emitIsPtr c)
+      fun c n kLen => do
+        let x ← bin .lshr (← ld .w64 c 8) (← k 1)
+        let w1 ← sel (← bin .ult x (← k 0x10000)) (← k 3) (← k 4)
+        let w2 ← sel (← bin .ult x (← k 0x800)) (← k 2) w1
+        let w ← sel (← bin .ult x (← k 0x80)) (← k 1) w2
+        let n' ← emitCheckedAdd n w
+        let k' ← bin .add kLen (← k 1)
+        let nxt ← ld .w64 c 16
+        pure (nxt, n', k')
+    let n1 ← emitCheckedAdd nBytes (← k 1)
+    let s ← callR "__mini_rt_alloc_str" #[n1, n1]
+    st .w64 s 24 kChars
+    let (_, dEnd) ← loop2 cs (← bin .add s (← k 32))
+      (fun c _ => emitIsPtr c)
+      fun c d => do
+        let x ← bin .lshr (← ld .w64 c 8) (← k 1)
+        let nxt ← ld .w64 c 16
+        let d' ← ifElse (← bin .ult x (← k 0x80))
+          (do
+            st .w8 d 0 x
+            bin .add d (← k 1))
+          (ifElse (← bin .ult x (← k 0x800))
+            (do
+              st .w8 d 0 (← bin .or (← k 0xC0) (← bin .lshr x (← k 6)))
+              st .w8 d 1 (← bin .or (← k 0x80) (← bin .and x (← k 63)))
+              bin .add d (← k 2))
+            (ifElse (← bin .ult x (← k 0x10000))
+              (do
+                st .w8 d 0 (← bin .or (← k 0xE0) (← bin .lshr x (← k 12)))
+                st .w8 d 1 (← bin .or (← k 0x80) (← bin .and (← bin .lshr x (← k 6)) (← k 63)))
+                st .w8 d 2 (← bin .or (← k 0x80) (← bin .and x (← k 63)))
+                bin .add d (← k 3))
+              (do
+                st .w8 d 0 (← bin .or (← k 0xF0) (← bin .lshr x (← k 18)))
+                st .w8 d 1 (← bin .or (← k 0x80) (← bin .and (← bin .lshr x (← k 12)) (← k 63)))
+                st .w8 d 2 (← bin .or (← k 0x80) (← bin .and (← bin .lshr x (← k 6)) (← k 63)))
+                st .w8 d 3 (← bin .or (← k 0x80) (← bin .and x (← k 63)))
+                bin .add d (← k 4))))
+        pure (nxt, d')
+    st .w8 dEnd 0 (← k 0)
+    callV "lean_dec_ref_cold" #[cs]
+    retV s
 ]
 
 /-- Optional 63-bit tagged small-Nat fallbacks + `rt_nat_to_size` for freestanding targets

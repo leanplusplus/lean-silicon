@@ -46,6 +46,8 @@ jobs:
           lake env .lake/build/bin/lean-silicon-test
       - name: The ARM64 objects against the toolchain's libleanshared, on this Mac
         run: scripts/run-macos-arm64-test.sh
+      - name: MiniRt RC tests, Init.Util, compile-module Init.Prelude, and freestanding Init execution
+        run: scripts/run-mini-rt-test.sh
 
   v435:
     runs-on: macos-15

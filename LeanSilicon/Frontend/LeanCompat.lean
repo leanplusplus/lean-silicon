@@ -192,12 +192,207 @@ def isExternCDecl (env : Environment) (fn : Name) : Bool :=
 def lookupImpureSig? (declName : Name) : CoreM (Option (Signature .impure)) :=
   getImpureSignature? declName
 
+private partial def renamePureCode (ren : NameMap Name) (code : Code .pure) : CompilerM (Code .pure) := do
+  match code with
+  | .let decl k =>
+    let decl' ← match decl.value with
+      | .const dn us args =>
+        match ren.find? dn with
+        | some dn' => decl.updateValue (.const dn' us args)
+        | none => pure decl
+      | _ => pure decl
+    return code.updateLet! decl' (← renamePureCode ren k)
+  | .fun decl k =>
+    let decl' ← decl.updateValue (← renamePureCode ren decl.value)
+    return code.updateFun! decl' (← renamePureCode ren k)
+  | .jp decl k =>
+    let decl' ← decl.updateValue (← renamePureCode ren decl.value)
+    return code.updateFun! decl' (← renamePureCode ren k)
+  | .cases cs =>
+    let alts ← cs.alts.mapMonoM fun a => return a.updateCode (← renamePureCode ren a.getCode)
+    return code.updateAlts! alts
+  | _ => return code
+
+private def renamePureDecl (ren : NameMap Name) (d : Decl .pure) : CompilerM (Decl .pure) := do
+  let name := ren.find? d.name |>.getD d.name
+  let value ← d.value.mapCodeM (renamePureCode ren)
+  return { d with name, value }
+
+/-- Rename any newly-extracted `_closed_N` declarations in `decls` whose name collides with an
+    already-imported declaration in `env.getModuleIdxFor?`. Because `findExtEntry?` consults
+    imported `.olean` entries before local state, a colliding `_closed_N` would read the stale
+    imported `impureSigExt` signature (e.g. `UInt8` instead of `tobject`) during `explicitBoxing`.
+    Closed terms are module-private (`exported := false`), so renaming colliding ones is ABI-safe. -/
+private def disambiguateClosedTerms (decls : Array (Decl .pure)) : CompilerM (Array (Decl .pure)) := do
+  let env ← getEnv
+  let mut ren : NameMap Name := {}
+  for d in decls do
+    if isClosedTermName env d.name && (env.getModuleIdxFor? d.name).isSome then
+      let mut cand := d.name.appendAfter "_ls"
+      let mut k := 0
+      while (env.getModuleIdxFor? cand).isSome || isClosedTermName env cand do
+        k := k + 1
+        cand := d.name.appendAfter s!"_ls{k}"
+      ren := ren.insert d.name cand
+  if ren.isEmpty then
+    return decls
+  let decls' ← decls.mapM (renamePureDecl ren)
+  modifyEnv fun env =>
+    closedTermCacheExt.modifyState env fun s =>
+      let map' := s.revExprs.foldl (init := s.map) fun m e =>
+        match m.find? e with
+        | some n => match ren.find? n with | some n' => m.insert e n' | none => m
+        | none => m
+      let names' := ren.foldl (init := s.constNames) fun ns oldN newN =>
+        (ns.erase oldN).insert newN
+      { s with map := map', constNames := names' }
+  for d in decls' do
+    if isClosedTermName (← getEnv) d.name then
+      d.saveMono
+  return decls'
+
+/-- Version-adaptive LCNF compilation for already-imported declarations.
+    On `lean4-stack-v4` (4.38+), `Lean.Compiler.LCNF.main` invokes `Uniqueness.withoutCheck`
+    which calls `computeLends` -> `lendExt.insert`; inserting a declaration owned by an
+    imported module (such as compiler-generated `._redArg` auxiliaries) triggers a panic in
+    `MapDeclarationExtension.insert`. Running the LCNF pass manager directly lets ordinary
+    imported SCCs skip `withoutCheck` while preserving full `checkAndStrip` for SCCs that
+    actually carry `@*` uniqueness or `@[secret]` annotations. -/
+local elab "compat_compile_imported_decls " declNames:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Uniqueness.lendExt then
+    Elab.Term.elabTerm
+      (← `(do
+        let declNames ← ($declNames : Array Name).filterM (Lean.Compiler.LCNF.shouldGenerateCode ·)
+        if declNames.isEmpty then return
+        Lean.Compiler.LCNF.CompilerM.run <| withAtLeastMaxRecDepth 8192 do
+          Lean.Compiler.LCNF.Uniqueness.setBatch declNames
+          let decls ← declNames.mapM Lean.Compiler.LCNF.toDecl
+          Lean.Compiler.LCNF.Uniqueness.setBatch declNames
+          Lean.Compiler.LCNF.Uniqueness.resetFailedDecls
+          let decls := Lean.Compiler.LCNF.markRecDecls decls
+          let manager ← Lean.Compiler.LCNF.getPassManager
+          let isCheckEnabled := Lean.Compiler.compiler.check.get (← getOptions)
+          let runPart (inPhase outPhase : Lean.Compiler.LCNF.Purity)
+              (passes : Array Lean.Compiler.LCNF.Pass)
+              (ds : Array (Lean.Compiler.LCNF.Decl inPhase)) :
+              Lean.Compiler.LCNF.CompilerM (Array (Lean.Compiler.LCNF.Decl outPhase)) := do
+            let mut state : (pu : Lean.Compiler.LCNF.Purity) × Array (Lean.Compiler.LCNF.Decl pu) := ⟨inPhase, ds⟩
+            for pass in passes do
+              let ds' ← Lean.Compiler.LCNF.withPhase pass.phase do
+                state.fst.withAssertPurity pass.phase.toPurity fun h =>
+                  pass.run (h ▸ state.snd)
+              state := ⟨_, ds'⟩
+              Lean.Compiler.LCNF.withPhase pass.phaseOut <|
+                Lean.Compiler.LCNF.checkpoint pass.name state.snd (isCheckEnabled || pass.shouldAlwaysRunCheck)
+            let out ← state.fst.withAssertPurity outPhase fun h => pure (h ▸ state.snd)
+            return out
+          let decls ← runPart .pure .pure manager.basePasses decls
+          let decls ← runPart .pure .pure manager.monoPasses decls
+          let sccs ← Lean.Compiler.LCNF.splitScc decls
+          let split := manager.monoPassesNoLambda.findIdx? (·.name == `extractClosed) |>.getD 0
+          let beforeExtract := manager.monoPassesNoLambda.extract 0 split
+          let afterExtract := manager.monoPassesNoLambda.extract split
+          let mut checkedAcc : Array (Array (Lean.Compiler.LCNF.Decl .pure)) := #[]
+          let mut uncheckedAcc : Array (Array (Lean.Compiler.LCNF.Decl .pure)) := #[]
+          for scc in sccs do
+            let needU ← Lean.Compiler.LCNF.Uniqueness.needsCheck #[scc] <||>
+                        Lean.Compiler.LCNF.Secret.needsUniqueCheck #[scc]
+            let needS ← Lean.Compiler.LCNF.Secret.needsSecretCheck #[scc]
+            if needU || needS then
+              checkedAcc := checkedAcc.push scc
+            else
+              uncheckedAcc := uncheckedAcc.push scc
+          let checkedSccs ← if !checkedAcc.isEmpty then do
+              let checkedBefore ← checkedAcc.mapM (runPart .pure .pure beforeExtract)
+              let needS ← Lean.Compiler.LCNF.Secret.needsSecretCheck checkedBefore
+              let checkedAfterU ← Lean.Compiler.LCNF.withPhase .mono <|
+                Lean.Compiler.LCNF.Uniqueness.checkAndStrip checkedBefore
+              if needS then
+                Lean.Compiler.LCNF.withPhase .mono <| Lean.Compiler.LCNF.Secret.checkAndStrip checkedAfterU
+              else pure checkedAfterU
+            else pure #[]
+          let uncheckedSccs ← uncheckedAcc.mapM (runPart .pure .pure beforeExtract)
+          let extractPass := afterExtract.extract 0 1
+          let postExtract := afterExtract.extract 1 afterExtract.size
+          for ds in checkedSccs ++ uncheckedSccs do
+            let ds ← runPart .pure .pure extractPass ds
+            let ds ← disambiguateClosedTerms ds
+            let ds ← runPart .pure .impure postExtract ds
+            Lean.Compiler.LCNF.withPhase .impure do
+              discard <| runPart .impure .impure manager.impurePasses ds))
+      none
+  else
+    Elab.Term.elabTerm (← `(do Lean.Compiler.LCNF.main $declNames (← getOptions))) none
+
+/-- Lower already-specialized mono declarations from an imported module's `extraConstNames`
+    that were skipped by `specialize` due to `auxDeclCacheExt` hits, so `compile-module`
+    does not emit dangling references to cached `*_spec_*` helpers. -/
+local elab "compat_compile_cached_mono_decls " monoDecls:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Uniqueness.lendExt then
+    Elab.Term.elabTerm
+      (← `(do
+        let ds : Array (Lean.Compiler.LCNF.Decl .pure) := $monoDecls
+        if ds.isEmpty then return
+        Lean.Compiler.LCNF.CompilerM.run <| withAtLeastMaxRecDepth 8192 do
+          let manager ← Lean.Compiler.LCNF.getPassManager
+          let isCheckEnabled := Lean.Compiler.compiler.check.get (← getOptions)
+          let runPart (inPhase outPhase : Lean.Compiler.LCNF.Purity)
+              (passes : Array Lean.Compiler.LCNF.Pass)
+              (inDecls : Array (Lean.Compiler.LCNF.Decl inPhase)) :
+              Lean.Compiler.LCNF.CompilerM (Array (Lean.Compiler.LCNF.Decl outPhase)) := do
+            let mut state : (pu : Lean.Compiler.LCNF.Purity) × Array (Lean.Compiler.LCNF.Decl pu) := ⟨inPhase, inDecls⟩
+            for pass in passes do
+              let ds' ← Lean.Compiler.LCNF.withPhase pass.phase do
+                state.fst.withAssertPurity pass.phase.toPurity fun h =>
+                  pass.run (h ▸ state.snd)
+              state := ⟨_, ds'⟩
+              Lean.Compiler.LCNF.withPhase pass.phaseOut <|
+                Lean.Compiler.LCNF.checkpoint pass.name state.snd (isCheckEnabled || pass.shouldAlwaysRunCheck)
+            let out ← state.fst.withAssertPurity outPhase fun h => pure (h ▸ state.snd)
+            return out
+          let internalizeDecl (d : Lean.Compiler.LCNF.Decl .pure) :
+              Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Decl .pure) :=
+            (do
+              let params ← d.params.mapM Lean.Compiler.LCNF.Internalize.internalizeParam
+              let value : Lean.Compiler.LCNF.DeclValue .pure ← match d.value with
+                | .code c => pure (.code (← Lean.Compiler.LCNF.Internalize.internalizeCode c))
+                | .extern e => pure (.extern e)
+              return { d with params, value }).run' {} {}
+          let ds ← ds.mapM internalizeDecl
+          let sccs ← Lean.Compiler.LCNF.splitScc ds
+          let split := manager.monoPassesNoLambda.findIdx? (·.name == `extractClosed) |>.getD 0
+          let beforeExtract := manager.monoPassesNoLambda.extract 0 split
+          let afterExtract := manager.monoPassesNoLambda.extract split
+          let extractPass := afterExtract.extract 0 1
+          let postExtract := afterExtract.extract 1 afterExtract.size
+          for scc in sccs do
+            let scc ← runPart .pure .pure beforeExtract scc
+            let scc ← runPart .pure .pure extractPass scc
+            let scc ← disambiguateClosedTerms scc
+            let scc ← runPart .pure .impure postExtract scc
+            Lean.Compiler.LCNF.withPhase .impure do
+              discard <| runPart .impure .impure manager.impurePasses scc))
+      none
+  else
+    Elab.Term.elabTerm (← `(pure ())) none
+
+/-- Compile already-imported declarations into `impureExt` cleanly without panicking on
+    non-local `MapDeclarationExtension.insert` calls. -/
+def compileImportedDecls (declNames : Array Name) : CoreM Unit :=
+  compat_compile_imported_decls declNames
+
+/-- Lower cached mono auxiliary declarations (e.g. `*_spec_*` from `extraConstNames`) into `impureExt`. -/
+def compileCachedMonoDecls (decls : Array (Decl .pure)) : CoreM Unit :=
+  compat_compile_cached_mono_decls decls
+
 /-- Retrieve `LCNF.Decl .impure` from the current environment if present, otherwise run
     Lean's LCNF pipeline on `declName` inside `CoreM` to produce it without touching `lean4`. -/
 def getOrCompileImpureDecl (declName : Name) : CoreM (Option (Decl .impure)) := do
   if let some d ← getLocalImpureDecl? declName then
     return some d
-  Lean.Compiler.LCNF.main #[declName] (← getOptions)
+  compileImportedDecls #[declName]
   getLocalImpureDecl? declName
 
 /-- Whether `n`'s terminal component is a `lean-silicon` compile-time metadata declaration (`__ls_*`). -/
@@ -246,13 +441,31 @@ def compileAndCollectLocalDecls (modName : Name) (declNames : Array Name)
       if (← getLocalImpureDecl? dn).isNone then
         toCompile := toCompile.push dn
   if !toCompile.isEmpty then
-    Lean.Compiler.LCNF.main toCompile (← getOptions)
+    compileImportedDecls toCompile
   let roots :=
     if declNames.isEmpty then
       modDecls.filter fun n => !isLsMetaRelatedName n && !isClosedTermName env n && (!skipBoxed || !isBoxedName n)
     else
       declNames
-  let (localDecls, _) ← collectUsedDecls roots
+  -- Fixpoint: lower any cached mono auxiliaries (e.g. `*_spec_*` hits in `auxDeclCacheExt`)
+  -- owned by `modName` that are referenced by compiled decls but not yet in `impureExt`.
+  let mut localDecls : Array (Decl .impure) := #[]
+  let modIdx? := env.getModuleIdx? modName
+  for _ in [0 : 16] do
+    let (ld, extSigs) ← collectUsedDecls roots
+    localDecls := ld
+    let mut missingMono : Array (Decl .pure) := #[]
+    if let some modIdx := modIdx? then
+      for sig in extSigs do
+        if !isExtern env sig.name && !isLsMetaRelatedName sig.name &&
+            env.getModuleIdxFor? sig.name == some modIdx then
+          if (← getLocalImpureDecl? sig.name).isNone then
+            if let some md ← getMonoDecl? sig.name then
+              if md.value matches .code .. then
+                missingMono := missingMono.push md
+    if missingMono.isEmpty then
+      break
+    compileCachedMonoDecls missingMono
   let env ← getEnv
   let declIds := localDecls.map (·.name)
   let indexMap := getImpureDeclIndices env declIds
