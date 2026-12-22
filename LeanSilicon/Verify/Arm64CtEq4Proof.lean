@@ -364,6 +364,7 @@ def selectBitLowIR : LowIR.Func := {
     term := .ret (some 13)
   }]
   secret := true
+  secretParams := #[0, 1, 2]
   noAlloc := true
 }
 
@@ -385,6 +386,7 @@ def selectMaskLowIR : LowIR.Func := {
     term := .ret (some 6)
   }]
   secret := true
+  secretParams := #[0, 1, 2]
   noAlloc := true
 }
 

@@ -118,6 +118,9 @@ private def emitLowMod (opts : CliOpts) (globals : Array GlobalDef) (funcs : Arr
     IO.eprintln "error: x86_64 Mach-O is not supported; use --format elf64 or --arch arm64"
     return 1
 
+private def allowedSecretCallsOf (wipeHook? : Option String) : Array String :=
+  #["lean_wipe_free_ctor", "lean_wipe_bytes"] ++ (wipeHook?.toList.toArray)
+
 unsafe def compileModuleDecls (opts : CliOpts) (modStr : String) (outObjPath : System.FilePath)
     (declStrs : List String) (wholeModule : Bool) : IO UInt32 := do
   initSearchPath (← findSysroot)
@@ -130,7 +133,7 @@ unsafe def compileModuleDecls (opts : CliOpts) (modStr : String) (outObjPath : S
       match ← compileModuleToLowIR modName targetDecls opts.emitInit opts.wipeHook? opts.emitMain opts.skipBoxed with
       | .ok m => return m
       | .error e => throwError "compileModuleToLowIR failed: {e}"
-    let errs := checkModule lowMod
+    let errs := checkModuleWithCallees lowMod (allowedSecretCallsOf opts.wipeHook?)
     if !errs.isEmpty then
       for e in errs do IO.eprintln s!"check error: {e}"
       return 1
@@ -178,7 +181,7 @@ unsafe def compileSourceFile (opts : CliOpts) (filePath : System.FilePath)
     match ← compileCurrentModuleToLowIR modName targetDecls opts.emitInit opts.wipeHook? opts.emitMain opts.skipBoxed with
     | .ok m => return m
     | .error e => throwError "compileCurrentModuleToLowIR failed: {e}"
-  let errs := checkModule lowMod
+  let errs := checkModuleWithCallees lowMod (allowedSecretCallsOf opts.wipeHook?)
   if !errs.isEmpty then
     for e in errs do IO.eprintln s!"check error: {e}"
     return 1
@@ -245,7 +248,7 @@ private def parseFlags (args : List String) (opts : CliOpts := {}) :
 
 private def emitCheckedLowMod (opts : CliOpts) (lowMod : LowIR.Module)
     (outObjPath : System.FilePath) : IO UInt32 := do
-  let errs := checkModule lowMod
+  let errs := checkModuleWithCallees lowMod (allowedSecretCallsOf opts.wipeHook?)
   if !errs.isEmpty then
     for e in errs do IO.eprintln s!"check error: {e}"
     return 1

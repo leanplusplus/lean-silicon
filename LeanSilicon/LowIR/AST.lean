@@ -279,6 +279,10 @@ structure Func where
   stackSlots : Array StackSlot := #[]
   blocks : Array Block
   secret : Bool := false
+  /-- Parameter VRegs known to carry secret scalar values (seeded into `secretTaint` in `LowIR.Check`). -/
+  secretParams : Array VReg := #[]
+  /-- Parameter VRegs pointing to secret structs/buffers (`@&`; loads taint derived values). -/
+  secretPtrParams : Array VReg := #[]
   noAlloc : Bool := false
   deriving Repr, Inhabited, BEq
 

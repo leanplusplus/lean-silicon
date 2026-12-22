@@ -54,6 +54,23 @@ local elab "compat_is_stack_local_let " d:term:max : term => do
   else
     Elab.Term.elabTerm (← `(false)) none
 
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.getSecretSig?` (`paramPub`). -/
+local elab "compat_secret_param_pub " declName:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Secret.getSecretSig? then
+    Elab.Term.elabTerm
+      (← `(do
+        match ← Lean.Compiler.LCNF.Secret.getSecretSig? $declName with
+        | some sig => return some sig.paramPub
+        | none => return none))
+      none
+  else
+    Elab.Term.elabTerm (← `(pure (none : Option (Array Bool)))) none
+
+/-- Return `@pub` flags for a declaration's parameters when `lean4-stack-v4` metadata is available. -/
+def getSecretParamPub? (declName : Name) : CoreM (Option (Array Bool)) :=
+  compat_secret_param_pub declName
+
 /-- Whether `declName` is marked `@[secret]` (or a `CT.*` secret helper) in `lean4-stack-v4`. -/
 def isSecretDecl (env : Environment) (declName : Name) : Bool :=
   compat_is_secret_fn env declName
@@ -250,6 +267,11 @@ def isLocalAlwaysInlineHelper (env : Environment) (n : Name) : Bool :=
   | some .alwaysInline | some .macroInline => true
   | _ => false
 
+/-- Whether `n` (or the target of its `._boxed` wrapper) is a `private` unexported `@[always_inline]` / `@[macro_inline]` helper. -/
+def isPrivateAlwaysInlineOrBoxed (env : Environment) (n : Name) : Bool :=
+  let base := if isBoxedName n then n.getPrefix else n
+  isPrivateName base && isLocalAlwaysInlineHelper env base
+
 /-- Collect already-compiled local `Decl .impure` declarations from the current elaborated module
     (e.g. after `Elab.runFrontend`), without re-running `LCNF.main`. If `targetDecls` is empty,
     collects every local impure declaration in the module in topological order. -/
@@ -261,6 +283,7 @@ def collectCurrentModuleLocalDecls (targetDecls : Array Name)
       let all ← getLocalImpureDecls
       pure <| all.filter fun n =>
         !isLsMetaRelatedName n && !isClosedTermName env n &&
+        !isPrivateAlwaysInlineOrBoxed env n &&
         (!skipBoxed || (!isBoxedName n && !isLocalAlwaysInlineHelper env n))
     else
       pure targetDecls

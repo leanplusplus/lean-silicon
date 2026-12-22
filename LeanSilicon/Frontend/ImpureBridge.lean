@@ -3087,6 +3087,21 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
     let rawParamTys := if useBoxedArrayAbi then #[ValTy.int] else psNoVoid.map (fun p => valTyOfImpureType p.type)
     let paramTys := if rawParamTys.any ValTy.isFloat then rawParamTys else #[]
     let retTy := valTyOfImpureType decl.type
+    let mut secretParams : Array VReg := #[]
+    let mut secretPtrParams : Array VReg := #[]
+    if isSec && !useBoxedArrayAbi then
+      let pubFlags? ← LeanCompat.getSecretParamPub? decl.name
+      let mut pIdx := 0
+      for (p, vr) in psNoVoid.zip params do
+        let isPub := match pubFlags? with
+          | some arr => arr[pIdx]?.getD false
+          | none => false
+        if !isPub then
+          if p.type.isObj then
+            secretPtrParams := secretPtrParams.push vr
+          else
+            secretParams := secretParams.push vr
+        pIdx := pIdx + 1
     return .ok {
       name := decl.name.toString
       symbol := sym
@@ -3097,6 +3112,8 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
       stackSlots := st.stackSlots
       blocks := ordered
       secret := isSec
+      secretParams
+      secretPtrParams
       noAlloc := isSec
     }
 

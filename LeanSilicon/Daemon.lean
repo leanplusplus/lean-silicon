@@ -307,7 +307,8 @@ unsafe def handleCompileFile (stateRef : IO.Ref DaemonState) (req : CompileReque
       elabMs := nsToMs t0 tElab, irMs := nsToMs tElab tEnd, totalMs := nsToMs t0 tEnd
     }
 
-  let errs := checkModule lowMod
+  let allowedSecretCalls := #["lean_wipe_free_ctor", "lean_wipe_bytes"] ++ (req.wipeHook?.toList.toArray)
+  let errs := checkModuleWithCallees lowMod allowedSecretCalls
   if !errs.isEmpty then
     let tEnd ← IO.monoNanosNow
     return {

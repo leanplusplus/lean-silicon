@@ -841,8 +841,14 @@ private def testHardwareOps : IO Unit := do
     | .ok ef => pure ef
     | .error e => throw <| IO.userError s!"compileArmFunc(atomArmTest) failed: {e}"
 
-  -- 4. Verify LowIR.Check rejects hwTimer / armSysRegRead / hwWfi inside @[secret]
-  for (label, badInstr) in #[("hwTimer", LowIR.Instr.hwTimer 1), ("armSysRegRead", LowIR.Instr.armSysRegRead 1 0x5F01), ("hwWfi", LowIR.Instr.hwWfi)] do
+  -- 4. Verify LowIR.Check rejects hwTimer / armSysRegRead / hwWfi / callIndirect / volatile / atomic / secret-slot taint
+  for (label, badInstr) in #[
+      ("hwTimer", LowIR.Instr.hwTimer 1),
+      ("armSysRegRead", LowIR.Instr.armSysRegRead 1 0x5F01),
+      ("hwWfi", LowIR.Instr.hwWfi),
+      ("callIndirect", LowIR.Instr.callIndirect (some 1) 0 #[]),
+      ("volatileLoad", LowIR.Instr.volatileLoad 1 .w64 0 0),
+      ("atomicFetchAdd32", LowIR.Instr.atomicFetchAdd32 1 0 0)] do
     let badFn : LowIR.Func := {
       name := s!"secretBad_{label}", symbol := s!"secretBad_{label}", exported := true, secret := true,
       params := #[0],
@@ -850,6 +856,79 @@ private def testHardwareOps : IO Unit := do
     }
     if (LowIR.checkFunc badFn).isEmpty then
       throw <| IO.userError s!"LowIR.Check failed to reject {label} in secret function"
+  -- Secret-slot-derived load index & publicCond branch must be rejected
+  let badTaintLoad : LowIR.Func := {
+    name := "secretBad_taintLoad", symbol := "secretBad_taintLoad", exported := true, secret := true,
+    params := #[0], stackSlots := #[{ id := 0, sizeBytes := 8, align := 8, secret := true }],
+    blocks := #[{
+      id := 0, params := #[],
+      instrs := #[.stackAddr 1 0, .load 2 .w64 1 0, .bin 3 .add 0 2, .load 4 .w8 3 0],
+      term := .ret (some 4)
+    }]
+  }
+  if (LowIR.checkFunc badTaintLoad).isEmpty then
+    throw <| IO.userError "LowIR.Check failed to reject secret-tainted load address"
+  let badTaintBr : LowIR.Func := {
+    name := "secretBad_taintBr", symbol := "secretBad_taintBr", exported := true, secret := true,
+    params := #[], stackSlots := #[{ id := 0, sizeBytes := 8, align := 8, secret := true }],
+    blocks := #[
+      { id := 0, params := #[],
+        instrs := #[.stackAddr 1 0, .load 2 .w64 1 0],
+        term := .br 2 1 #[] 2 #[] true },
+      { id := 1, params := #[], instrs := #[.const 3 1], term := .ret (some 3) },
+      { id := 2, params := #[], instrs := #[.const 4 0], term := .ret (some 4) }
+    ]
+  }
+  if (LowIR.checkFunc badTaintBr).isEmpty then
+    throw <| IO.userError "LowIR.Check failed to reject branch on secret-tainted condition (even with publicCond=true)"
+  let badCalleeMod : LowIR.Module := {
+    name := "badCalleeMod",
+    funcs := #[
+      { name := "pubFn", symbol := "pubFn", exported := true, secret := false, params := #[0],
+        blocks := #[{ id := 0, term := .ret (some 0) }] },
+      { name := "secCaller", symbol := "secCaller", exported := true, secret := true, params := #[0],
+        blocks := #[{ id := 0, instrs := #[.call (some 1) "pubFn" #[0]], term := .ret (some 1) }] }
+    ]
+  }
+  if (LowIR.checkModuleWithCallees badCalleeMod).isEmpty then
+    throw <| IO.userError "LowIR.checkModuleWithCallees failed to reject call to non-secret callee"
+  -- secretParams / secretPtrParams taint checks
+  let badSecParamLoad : LowIR.Func := {
+    name := "secretBad_paramLoad", symbol := "secretBad_paramLoad", exported := true, secret := true,
+    params := #[0, 1], secretParams := #[1],
+    blocks := #[{ id := 0, instrs := #[.bin 2 .add 0 1, .load 3 .w8 2 0], term := .ret (some 3) }]
+  }
+  if (LowIR.checkFunc badSecParamLoad).isEmpty then
+    throw <| IO.userError "LowIR.Check failed to reject load indexed by secretParams"
+  let badSecParamBr : LowIR.Func := {
+    name := "secretBad_paramBr", symbol := "secretBad_paramBr", exported := true, secret := true,
+    params := #[0], secretParams := #[0],
+    blocks := #[
+      { id := 0, term := .br 0 1 #[] 2 #[] true },
+      { id := 1, instrs := #[.const 1 1], term := .ret (some 1) },
+      { id := 2, instrs := #[.const 2 0], term := .ret (some 2) }
+    ]
+  }
+  if (LowIR.checkFunc badSecParamBr).isEmpty then
+    throw <| IO.userError "LowIR.Check failed to reject branch on secretParams (even with publicCond=true)"
+  let badSecPtrLoad : LowIR.Func := {
+    name := "secretBad_ptrLoad", symbol := "secretBad_ptrLoad", exported := true, secret := true,
+    params := #[0, 1], secretPtrParams := #[0],
+    blocks := #[{ id := 0, instrs := #[.load 2 .w64 0 0, .bin 3 .add 1 2, .load 4 .w8 3 0], term := .ret (some 4) }]
+  }
+  if (LowIR.checkFunc badSecPtrLoad).isEmpty then
+    throw <| IO.userError "LowIR.Check failed to reject load indexed by word loaded from secretPtrParams"
+  let badSecPtrBr : LowIR.Func := {
+    name := "secretBad_ptrBr", symbol := "secretBad_ptrBr", exported := true, secret := true,
+    params := #[0], secretPtrParams := #[0],
+    blocks := #[
+      { id := 0, instrs := #[.load 1 .w64 0 0], term := .br 1 1 #[] 2 #[] true },
+      { id := 1, instrs := #[.const 2 1], term := .ret (some 2) },
+      { id := 2, instrs := #[.const 3 0], term := .ret (some 3) }
+    ]
+  }
+  if (LowIR.checkFunc badSecPtrBr).isEmpty then
+    throw <| IO.userError "LowIR.Check failed to reject branch on word loaded from secretPtrParams"
   IO.println s!"  [HW-OPS]     volatileLoad/Store + barriers + pause/wfi + rdtsc/mrs PASS (x86={efX86.code.size} B Rattle-verified, arm64={efArm.code.size} B DeepMind-verified, Opt non-CSE/DCE + secret-gate verified)"
 
 private def testMiniCompilerAndRt : IO Unit := do
