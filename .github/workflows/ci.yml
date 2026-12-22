@@ -53,6 +53,10 @@ jobs:
         run: scripts/run-macos-arm64-test.sh
       - name: MiniRt RC tests, Init.Util, compile-module Init.Prelude, and freestanding Init execution
         run: scripts/run-mini-rt-test.sh
+      - name: Axiom audit gate for all 4 machine-code equivalence proofs
+        run: scripts/check-proof-axioms.sh
+      - name: Native @[secret] barriers, wipes, lean_scrub_stack, .secret.json, and lean-bincheck E2E gate
+        run: scripts/run-secret-e2e-test.sh
 
   v435:
     runs-on: ${{ (github.event.pull_request.head.repo.fork && 'macos-15') || vars.MACOS_RUNNER || 'macos-15' }}

@@ -7,6 +7,7 @@ import LeanSilicon.Target.ARM64.Emit
 import LeanSilicon.Object.ELF64
 import LeanSilicon.Object.MachO64
 import LeanSilicon.Frontend.ImpureBridge
+import LeanSilicon.Frontend.SecretManifest
 import LeanSilicon.Frontend.MiniLower
 import LeanSilicon.Runtime.MiniRt
 import LeanSilicon.Verify.X86Sim
@@ -22,6 +23,7 @@ open LeanSilicon.Target.ARM64
 open LeanSilicon.Object.ELF64
 open LeanSilicon.Object.MachO64
 open LeanSilicon.Frontend.ImpureBridge
+open LeanSilicon.Frontend.SecretManifest
 open LeanSilicon.Frontend.MiniLower
 open LeanSilicon.Runtime.MiniRt
 open LeanSilicon.Verify.X86Sim
@@ -35,6 +37,8 @@ structure CliOpts where
   emitMain : Bool := true
   skipBoxed : Bool := false
   wipeHook? : Option String := none
+  secretManifestPath? : Option System.FilePath := none
+  emitSecretManifest : Bool := false
   setupPath? : Option System.FilePath := none
   modName? : Option Name := none
   verifyRoundTrip : Bool := false
@@ -119,7 +123,27 @@ private def emitLowMod (opts : CliOpts) (globals : Array GlobalDef) (funcs : Arr
     return 1
 
 private def allowedSecretCallsOf (wipeHook? : Option String) : Array String :=
-  #["lean_wipe_free_ctor", "lean_wipe_bytes"] ++ (wipeHook?.toList.toArray)
+  #[
+    "lean_wipe_free_ctor", "lean_wipe_bytes",
+    "lean_free_object", "lean_free_small_object", "lean_alloc_object",
+    "lean_scrub_stack",
+    "lean_secret_buf_alloc", "lean_secret_buf_size", "lean_secret_buf_uget",
+    "lean_secret_buf_uset", "lean_secret_buf_ct_eq", "lean_secret_buf_wipe"
+  ] ++ (wipeHook?.toList.toArray)
+
+private def writeSecretManifestIfRequested (opts : CliOpts) (outObjPath : System.FilePath)
+    (manifest : SecretManifest) : IO Unit := do
+  match opts.secretManifestPath? with
+  | some p =>
+    IO.FS.writeFile p (manifest.renderJson ++ "\n")
+    if !opts.quiet then
+      IO.println s!"  [SECRET-MANIFEST] wrote {manifest.symbols.size} symbol(s) -> {p}"
+  | none =>
+    if opts.emitSecretManifest && !manifest.symbols.isEmpty then
+      let autoPath : System.FilePath := s!"{outObjPath}.secret.json"
+      IO.FS.writeFile autoPath (manifest.renderJson ++ "\n")
+      if !opts.quiet then
+        IO.println s!"  [SECRET-MANIFEST] wrote {manifest.symbols.size} symbol(s) -> {autoPath}"
 
 unsafe def compileModuleDecls (opts : CliOpts) (modStr : String) (outObjPath : System.FilePath)
     (declStrs : List String) (wholeModule : Bool) : IO UInt32 := do
@@ -129,29 +153,46 @@ unsafe def compileModuleDecls (opts : CliOpts) (modStr : String) (outObjPath : S
   let env ← importModules #[{ module := modName, importAll := true }] {} 0 (loadExts := true)
   if wholeModule then
     let targetDecls := declStrs.toArray.map parseName
-    let lowMod ← runCore env do
-      match ← compileModuleToLowIR modName targetDecls opts.emitInit opts.wipeHook? opts.emitMain opts.skipBoxed with
-      | .ok m => return m
+    let (lowMod, manifest) ← runCore env do
+      match ← compileModuleToLowIRWithDecls modName targetDecls opts.emitInit opts.wipeHook? opts.emitMain opts.skipBoxed with
+      | .ok (m, localDecls) =>
+        let man ←
+          if opts.secretManifestPath?.isSome || opts.emitSecretManifest then
+            buildSecretManifestForDecls opts.arch localDecls
+          else
+            pure { isa := isaStringOfArch opts.arch }
+        return (m, man)
       | .error e => throwError "compileModuleToLowIR failed: {e}"
     let errs := checkModuleWithCallees lowMod (allowedSecretCallsOf opts.wipeHook?)
     if !errs.isEmpty then
       for e in errs do IO.eprintln s!"check error: {e}"
       return 1
-    emitLowMod opts lowMod.globals lowMod.funcs outObjPath modStr
+    let rc ← emitLowMod opts lowMod.globals lowMod.funcs outObjPath modStr
+    if rc == 0 then
+      writeSecretManifestIfRequested opts outObjPath manifest
+    return rc
   else
     let mut lowFuncs : Array LowIR.Func := #[]
+    let mut compiledDecls : Array (Lean.Compiler.LCNF.Decl .impure) := #[]
     for ds in declStrs do
       let dn := parseName ds
-      let fn ← runCore env do
-        match ← compileEnvDeclToLowIR dn with
-        | .ok f => return f
+      let (fn, decl) ← runCore env do
+        let some d ← LeanSilicon.Frontend.LeanCompat.getOrCompileImpureDecl dn
+          | throwError "no LCNF.Decl .impure found for {dn}"
+        match ← lowerImpureDecl d (wipeHook? := opts.wipeHook?) with
+        | .ok f => return (f, d)
         | .error e => throwError "ImpureBridge failed on {dn}: {e}"
       let errs := checkFunc fn
       if !errs.isEmpty then
         for e in errs do IO.eprintln s!"check error in {dn}: {e}"
         return 1
       lowFuncs := lowFuncs.push fn
-    emitLowMod opts #[] lowFuncs outObjPath modStr
+      compiledDecls := compiledDecls.push decl
+    let rc ← emitLowMod opts #[] lowFuncs outObjPath modStr
+    if rc == 0 && (opts.secretManifestPath?.isSome || opts.emitSecretManifest) then
+      let manifest ← runCore env (buildSecretManifestForDecls opts.arch compiledDecls)
+      writeSecretManifestIfRequested opts outObjPath manifest
+    return rc
 
 /-- Elaborate a standalone `.lean` source file directly (checking all theorems, `@[secret]`, and
     `@*` uniqueness checks in-process) and compile it straight to a native object file with zero C.
@@ -177,15 +218,24 @@ unsafe def compileSourceFile (opts : CliOpts) (filePath : System.FilePath)
         IO.eprintln s!"elaboration failed for {filePath}"
         return 1
   let targetDecls := declStrs.toArray.map parseName
-  let lowMod ← runCore env do
-    match ← compileCurrentModuleToLowIR modName targetDecls opts.emitInit opts.wipeHook? opts.emitMain opts.skipBoxed with
-    | .ok m => return m
+  let (lowMod, manifest) ← runCore env do
+    match ← compileCurrentModuleToLowIRWithDecls modName targetDecls opts.emitInit opts.wipeHook? opts.emitMain opts.skipBoxed with
+    | .ok (m, localDecls) =>
+      let man ←
+        if opts.secretManifestPath?.isSome || opts.emitSecretManifest then
+          buildSecretManifestForDecls opts.arch localDecls
+        else
+          pure { isa := isaStringOfArch opts.arch }
+      return (m, man)
     | .error e => throwError "compileCurrentModuleToLowIR failed: {e}"
   let errs := checkModuleWithCallees lowMod (allowedSecretCallsOf opts.wipeHook?)
   if !errs.isEmpty then
     for e in errs do IO.eprintln s!"check error: {e}"
     return 1
-  emitLowMod opts lowMod.globals lowMod.funcs outObjPath modName.toString
+  let rc ← emitLowMod opts lowMod.globals lowMod.funcs outObjPath modName.toString
+  if rc == 0 then
+    writeSecretManifestIfRequested opts outObjPath manifest
+  return rc
 
 private def parseFlags (args : List String) (opts : CliOpts := {}) :
     Except String (CliOpts × List String) :=
@@ -225,6 +275,10 @@ private def parseFlags (args : List String) (opts : CliOpts := {}) :
     parseFlags rest { opts with skipBoxed := true }
   | "--wipe-hook" :: sym :: rest =>
     parseFlags rest { opts with wipeHook? := some sym }
+  | "--secret-manifest" :: p :: rest =>
+    parseFlags rest { opts with secretManifestPath? := some p }
+  | "--emit-secret-manifest" :: rest =>
+    parseFlags rest { opts with emitSecretManifest := true }
   | "--setup" :: p :: rest =>
     parseFlags rest { opts with setupPath? := some p }
   | "--mod-name" :: m :: rest =>
@@ -252,7 +306,10 @@ private def emitCheckedLowMod (opts : CliOpts) (lowMod : LowIR.Module)
   if !errs.isEmpty then
     for e in errs do IO.eprintln s!"check error: {e}"
     return 1
-  emitLowMod opts lowMod.globals lowMod.funcs outObjPath lowMod.name
+  let rc ← emitLowMod opts lowMod.globals lowMod.funcs outObjPath lowMod.name
+  if rc == 0 && (opts.secretManifestPath?.isSome || opts.emitSecretManifest) then
+    writeSecretManifestIfRequested opts outObjPath (buildSecretManifestForLowMod opts.arch lowMod)
+  return rc
 
 unsafe def main (args : List String) : IO UInt32 := do
   let (opts, rest) ← match parseFlags args with
@@ -325,8 +382,8 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.println "flags: --target <triple>  --arch x86_64|arm64  --format elf64|macho64"
     IO.println "       --platform macos|ios|iossim|maccatalyst  --minos <maj.min>"
     IO.println "       --setup <Mod.setup.json>  --mod-name <Mod>  --no-init  --no-main  --no-boxed"
-    IO.println "       --wipe-hook <sym>  --visibility default|hidden  --[no-]function-sections"
-    IO.println "       --verify-roundtrip  --quiet"
+    IO.println "       --wipe-hook <sym>  --secret-manifest <out.secret.json>  --emit-secret-manifest"
+    IO.println "       --visibility default|hidden  --[no-]function-sections  --verify-roundtrip  --quiet"
     return 1
 
 end LeanSilicon.Main

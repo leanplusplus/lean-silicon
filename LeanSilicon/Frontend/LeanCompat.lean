@@ -20,12 +20,38 @@ open Lean
 open Lean.Compiler
 open Lean.Compiler.LCNF
 
-/-- Version-adaptive elaboration for `lean4-stack-v4` `@[secret]` function detection. -/
+private partial def hasSecretFnPrefixWith (isSec : Name → Bool) : Name → Bool
+  | .anonymous => false
+  | n => isSec n || match n with
+    | .str p _ | .num p _ => hasSecretFnPrefixWith isSec p
+    | .anonymous => false
+
+private def hasSecretFnAfterAtWith (isSec : Name → Bool) (n : Name) : Bool :=
+  let rec check (acc : Name) : List Name → Bool
+    | [] => false
+    | c :: cs =>
+      let next := match c with
+        | .str .anonymous s => .str acc s
+        | .num .anonymous k => .num acc k
+        | _ => acc ++ c
+      isSec next || check next cs
+  let rec go : List Name → Bool
+    | [] => false
+    | `_at_ :: rest => check .anonymous rest || go rest
+    | _ :: rest => go rest
+  go n.components
+
+private def isSecretDeclWith (isSec : Name → Bool) (dn : Name) : Bool :=
+  !isBoxedName dn && ((`CT).isPrefixOf dn || hasSecretFnPrefixWith isSec dn || hasSecretFnAfterAtWith isSec dn)
+
+/-- Version-adaptive elaboration for `lean4-stack-v4` `@[secret]` function detection
+    (including synthesized auxiliaries with a `@[secret]` prefix or `_at_<secretFn>` segment,
+    matching `EmitC.isSecretFnForCodegen`). -/
 local elab "compat_is_secret_fn " env:term:max declName:term:max : term => do
   let curEnv ← getEnv
   if curEnv.contains `Lean.Compiler.LCNF.Secret.isSecretFn then
     Elab.Term.elabTerm
-      (← `(!isBoxedName $declName && (Lean.Compiler.LCNF.Secret.isSecretFn $env $declName || (`CT).isPrefixOf $declName)))
+      (← `(isSecretDeclWith (Lean.Compiler.LCNF.Secret.isSecretFn $env) $declName))
       none
   else
     Elab.Term.elabTerm (← `(false)) none
@@ -54,10 +80,18 @@ local elab "compat_is_stack_local_let " d:term:max : term => do
   else
     Elab.Term.elabTerm (← `(false)) none
 
-/-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.getSecretSig?` (`paramPub`). -/
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.getSecretSig?` / `getSecretHelperParamPub?`. -/
 local elab "compat_secret_param_pub " declName:term:max : term => do
   let curEnv ← getEnv
-  if curEnv.contains `Lean.Compiler.LCNF.Secret.getSecretSig? then
+  if curEnv.contains `Lean.Compiler.LCNF.Secret.getSecretSig? &&
+     curEnv.contains `Lean.Compiler.LCNF.Secret.getSecretHelperParamPub? then
+    Elab.Term.elabTerm
+      (← `(do
+        match ← Lean.Compiler.LCNF.Secret.getSecretSig? $declName with
+        | some sig => return some sig.paramPub
+        | none => return Lean.Compiler.LCNF.Secret.getSecretHelperParamPub? (← getEnv) $declName))
+      none
+  else if curEnv.contains `Lean.Compiler.LCNF.Secret.getSecretSig? then
     Elab.Term.elabTerm
       (← `(do
         match ← Lean.Compiler.LCNF.Secret.getSecretSig? $declName with
@@ -67,9 +101,106 @@ local elab "compat_secret_param_pub " declName:term:max : term => do
   else
     Elab.Term.elabTerm (← `(pure (none : Option (Array Bool)))) none
 
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.getSecretScrubBytes?`. -/
+local elab "compat_secret_scrub_bytes " env:term:max declName:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Secret.getSecretScrubBytes? then
+    Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.Secret.getSecretScrubBytes? $env $declName)) none
+  else
+    Elab.Term.elabTerm (← `((none : Option Nat))) none
+
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.isEffectiveSecretFn`. -/
+local elab "compat_is_secret_fn_for_manifest " env:term:max declName:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Secret.isEffectiveSecretFn then
+    Elab.Term.elabTerm
+      (← `(!isBoxedName $declName && Lean.Compiler.LCNF.Secret.isEffectiveSecretFn $env $declName))
+      none
+  else
+    Elab.Term.elabTerm (← `(false)) none
+
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.isBuiltinSecretFn`. -/
+local elab "compat_is_builtin_secret_fn " declName:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Secret.isBuiltinSecretFn then
+    Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.Secret.isBuiltinSecretFn $declName)) none
+  else
+    Elab.Term.elabTerm (← `(false)) none
+
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.isSecretTypeOrBuf`. -/
+local elab "compat_is_secret_type_or_buf " env:term:max typeName:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Secret.isSecretTypeOrBuf then
+    Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.Secret.isSecretTypeOrBuf $env $typeName)) none
+  else
+    Elab.Term.elabTerm (← `(false)) none
+
+/-- Portable version of `Lean.Compiler.LCNF.SecretCtorWipe` for both `lean4-stack-v4` and `v4.35.0`. -/
+structure SecretCtorWipeCompat where
+  info : CtorInfo
+  secretChildren : Array (Nat × Name × Option CtorInfo) := #[]
+
+/-- Portable version of `Lean.Compiler.LCNF.SecretWipeInfo` for both `lean4-stack-v4` and `v4.35.0`. -/
+inductive SecretWipeInfoCompat where
+  | single (ctor : SecretCtorWipeCompat)
+  | multi (typeName : Name) (hasScalar : Bool) (ctors : Array SecretCtorWipeCompat)
+
+/-- Version-adaptive elaboration for `Lean.Compiler.LCNF.collectSecretWipeMap`. -/
+local elab "compat_collect_secret_wipe_map " decl:term:max code:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.collectSecretWipeMap then
+    Elab.Term.elabTerm
+      (← `(Lean.Compiler.LCNF.CompilerM.run (phase := .impure) do
+        let raw ← Lean.Compiler.LCNF.collectSecretWipeMap $decl $code
+        let convCtor (cw : Lean.Compiler.LCNF.SecretCtorWipe) : SecretCtorWipeCompat :=
+          { info := cw.info, secretChildren := cw.secretChildren }
+        let mut out : Std.HashMap FVarId SecretWipeInfoCompat := {}
+        for (fv, wi) in raw do
+          let wi' : SecretWipeInfoCompat := match wi with
+            | .single cw => .single (convCtor cw)
+            | .multi tn hs cs => .multi tn hs (cs.map convCtor)
+          out := out.insert fv wi'
+        return out))
+      none
+  else
+    Elab.Term.elabTerm (← `(pure ({} : Std.HashMap FVarId SecretWipeInfoCompat))) none
+
+/-- Whether the host Lean toolchain supports `LetDecl.isStackLocal` (`lean4-stack-v4`). -/
+local elab "compat_has_stack_local_support" : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.LetDecl.isStackLocal then
+    Elab.Term.elabTerm (← `(true)) none
+  else
+    Elab.Term.elabTerm (← `(false)) none
+
 /-- Return `@pub` flags for a declaration's parameters when `lean4-stack-v4` metadata is available. -/
 def getSecretParamPub? (declName : Name) : CoreM (Option (Array Bool)) :=
   compat_secret_param_pub declName
+
+/-- Optional epilogue stack-scrub byte count on `@[secret scrub]` / `@[secret (scrub := N)]` decls. -/
+def getSecretScrubBytes? (env : Environment) (declName : Name) : Option Nat :=
+  compat_secret_scrub_bytes env declName
+
+/-- Whether `declName` should be included in `.secret.json` audit manifests. -/
+def isSecretFnForManifest (env : Environment) (declName : Name) : Bool :=
+  compat_is_secret_fn_for_manifest env declName
+
+/-- Whether `declName` is a built-in `CT.*` / `SecretBuffer.*` primitive. -/
+def isBuiltinSecretFn (declName : Name) : Bool :=
+  compat_is_builtin_secret_fn declName
+
+/-- Whether `typeName` is a `@[secret]` type or `SecretBuffer`. -/
+def isSecretTypeOrBuf (env : Environment) (typeName : Name) : Bool :=
+  compat_is_secret_type_or_buf env typeName
+
+/-- Collect per-`FVarId` heap `@[secret]` wipe metadata for `decl`/`code`. -/
+def collectSecretWipeMapCompat (decl : Decl .impure) (code : Code .impure) :
+    CoreM (Std.HashMap FVarId SecretWipeInfoCompat) :=
+  compat_collect_secret_wipe_map decl code
+
+/-- Whether the host Lean toolchain provides stack-local constructor escape metadata. -/
+def hasStackLocalSupport : Bool :=
+  compat_has_stack_local_support
 
 /-- Whether `declName` is marked `@[secret]` (or a `CT.*` secret helper) in `lean4-stack-v4`. -/
 def isSecretDecl (env : Environment) (declName : Name) : Bool :=
@@ -419,7 +550,9 @@ def isLsMetaRelatedName : Name → Bool
 
 /-- Ensure every computable declaration in `modName` (plus any explicit `declNames`) has been
     compiled into `impureExt` in `CoreM`, and return all transitively used local `Decl .impure`
-    declarations in topological order. If `declNames` is empty, collects the whole module. -/
+    declarations in topological order. If `declNames` is empty, collects the whole module,
+    including `._boxed` wrappers for `@[extern]` declarations and cross-module `explicitBoxing`
+    wrappers (`lean-silicon#7`). -/
 def compileAndCollectLocalDecls (modName : Name) (declNames : Array Name)
     (skipBoxed : Bool := false) : CoreM (Array (Decl .impure)) := do
   let env ← getEnv
@@ -428,7 +561,9 @@ def compileAndCollectLocalDecls (modName : Name) (declNames : Array Name)
     if h : modIdx.toNat < env.header.moduleData.size then
       let mdata := env.header.moduleData[modIdx.toNat]
       for cname in mdata.constNames do
-        if !isExtern env cname && !isLsMetaRelatedName cname &&
+        -- Include `@[extern]` decls when `!skipBoxed` so `explicitBoxing` emits their `._boxed`
+        -- wrappers (e.g. `_l_String_toByteArray___boxed`) into `impureExt`.
+        if (!isExtern env cname || !skipBoxed) && !isLsMetaRelatedName cname &&
             (!skipBoxed || !isBoxedName cname) then
           if (← getImpureSignature? cname).isSome then
             if ← shouldGenerateCode cname then
@@ -442,26 +577,48 @@ def compileAndCollectLocalDecls (modName : Name) (declNames : Array Name)
         toCompile := toCompile.push dn
   if !toCompile.isEmpty then
     compileImportedDecls toCompile
-  let roots :=
-    if declNames.isEmpty then
-      modDecls.filter fun n => !isLsMetaRelatedName n && !isClosedTermName env n && (!skipBoxed || !isBoxedName n)
-    else
-      declNames
   -- Fixpoint: lower any cached mono auxiliaries (e.g. `*_spec_*` hits in `auxDeclCacheExt`)
-  -- owned by `modName` that are referenced by compiled decls but not yet in `impureExt`.
+  -- owned by `modName` that are referenced by compiled decls (or their `._boxed` wrappers)
+  -- but not yet in `impureExt`, and root `collectUsedDecls` on ALL local impure declarations
+  -- (including cross-module `._boxed` wrappers synthesized by `explicitBoxing`).
   let mut localDecls : Array (Decl .impure) := #[]
   let modIdx? := env.getModuleIdx? modName
   for _ in [0 : 16] do
+    let envCur ← getEnv
+    let roots ←
+      if declNames.isEmpty then
+        let allLocal ← getLocalImpureDecls
+        let mut rootSet : NameSet := {}
+        let mut outRoots : Array Name := #[]
+        let pushIfRoot (n : Name) (rs : NameSet) (arr : Array Name) : NameSet × Array Name :=
+          if !rs.contains n && !isLsMetaRelatedName n && !isClosedTermName envCur n &&
+              (!skipBoxed || !isBoxedName n) then
+            (rs.insert n, arr.push n)
+          else
+            (rs, arr)
+        for n in modDecls do
+          let (rs, arr) := pushIfRoot n rootSet outRoots
+          rootSet := rs; outRoots := arr
+        for n in allLocal do
+          let (rs, arr) := pushIfRoot n rootSet outRoots
+          rootSet := rs; outRoots := arr
+        pure outRoots
+      else
+        pure declNames
     let (ld, extSigs) ← collectUsedDecls roots
     localDecls := ld
     let mut missingMono : Array (Decl .pure) := #[]
+    let mut seenMono : NameSet := {}
     if let some modIdx := modIdx? then
       for sig in extSigs do
-        if !isExtern env sig.name && !isLsMetaRelatedName sig.name &&
-            env.getModuleIdxFor? sig.name == some modIdx then
-          if (← getLocalImpureDecl? sig.name).isNone then
-            if let some md ← getMonoDecl? sig.name then
+        let candName := if isBoxedName sig.name then sig.name.getPrefix else sig.name
+        if !seenMono.contains candName && !isExtern envCur candName &&
+            !isLsMetaRelatedName candName &&
+            envCur.getModuleIdxFor? candName == some modIdx then
+          if (← getLocalImpureDecl? candName).isNone then
+            if let some md ← getMonoDecl? candName then
               if md.value matches .code .. then
+                seenMono := seenMono.insert candName
                 missingMono := missingMono.push md
     if missingMono.isEmpty then
       break

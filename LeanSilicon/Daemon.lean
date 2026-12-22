@@ -13,6 +13,7 @@ import LeanSilicon.Target.ARM64.Emit
 import LeanSilicon.Object.ELF64
 import LeanSilicon.Object.MachO64
 import LeanSilicon.Frontend.ImpureBridge
+import LeanSilicon.Frontend.SecretManifest
 
 /-!
   `leand`: Warm resident incremental native compiler daemon for `lean-silicon`.
@@ -42,6 +43,7 @@ open LeanSilicon.Target.ARM64
 open LeanSilicon.Object.ELF64
 open LeanSilicon.Object.MachO64
 open LeanSilicon.Frontend.ImpureBridge
+open LeanSilicon.Frontend.SecretManifest
 
 structure CompileRequest where
   cmd : String := "compile-file"
@@ -54,6 +56,7 @@ structure CompileRequest where
   emitMain : Bool := true
   hiddenVisibility : Bool := false
   wipeHook? : Option String := none
+  secretManifestPath? : Option String := none
   decls : Array String := #[]
   linkCmd? : Option (Array String) := none
   deriving Repr, Inhabited
@@ -141,6 +144,7 @@ def parseRequestJson (line : String) : Except String CompileRequest := do
     emitMain := getOptBool j "emitMain" true
     hiddenVisibility := getOptBool j "hidden" false
     wipeHook? := getOptStr j "wipeHook"
+    secretManifestPath? := getOptStr j "secretManifest"
     decls := (getOptStrArr j "decls").getD #[]
     linkCmd? := getOptStrArr j "linkCmd"
   }
@@ -158,6 +162,7 @@ def requestToJson (req : CompileRequest) : Json := Id.run do
   if let some s := req.setupPath? then kvs := ("setup", toJson s) :: kvs
   if let some t := req.target? then kvs := ("target", toJson t) :: kvs
   if let some w := req.wipeHook? then kvs := ("wipeHook", toJson w) :: kvs
+  if let some sm := req.secretManifestPath? then kvs := ("secretManifest", toJson sm) :: kvs
   if !req.decls.isEmpty then kvs := ("decls", toJson req.decls) :: kvs
   if let some lc := req.linkCmd? then kvs := ("linkCmd", toJson lc) :: kvs
   return Json.mkObj kvs
@@ -295,10 +300,14 @@ unsafe def handleCompileFile (stateRef : IO.Ref DaemonState) (req : CompileReque
   let tElab ← IO.monoNanosNow
 
   let targetDecls := req.decls.map parseName
-  let lowMod ← try
+  let (lowMod, manifest?) ← try
     runCore env do
-      match ← compileCurrentModuleToLowIR modName targetDecls req.emitInit req.wipeHook? req.emitMain with
-      | .ok m => return m
+      match ← compileCurrentModuleToLowIRWithDecls modName targetDecls req.emitInit req.wipeHook? req.emitMain with
+      | .ok (m, localDecls) =>
+        let man? ← match req.secretManifestPath? with
+          | some _ => some <$> buildSecretManifestForDecls spec.arch localDecls
+          | none => pure none
+        return (m, man?)
       | .error e => throwError "compileCurrentModuleToLowIR failed: {e}"
   catch e =>
     let tEnd ← IO.monoNanosNow
@@ -307,7 +316,13 @@ unsafe def handleCompileFile (stateRef : IO.Ref DaemonState) (req : CompileReque
       elabMs := nsToMs t0 tElab, irMs := nsToMs tElab tEnd, totalMs := nsToMs t0 tEnd
     }
 
-  let allowedSecretCalls := #["lean_wipe_free_ctor", "lean_wipe_bytes"] ++ (req.wipeHook?.toList.toArray)
+  let allowedSecretCalls := #[
+    "lean_wipe_free_ctor", "lean_wipe_bytes",
+    "lean_free_object", "lean_free_small_object", "lean_alloc_object",
+    "lean_scrub_stack",
+    "lean_secret_buf_alloc", "lean_secret_buf_size", "lean_secret_buf_uget",
+    "lean_secret_buf_uset", "lean_secret_buf_ct_eq", "lean_secret_buf_wipe"
+  ] ++ (req.wipeHook?.toList.toArray)
   let errs := checkModuleWithCallees lowMod allowedSecretCalls
   if !errs.isEmpty then
     let tEnd ← IO.monoNanosNow
@@ -328,6 +343,8 @@ unsafe def handleCompileFile (stateRef : IO.Ref DaemonState) (req : CompileReque
         elabMs := nsToMs t0 tElab, irMs := nsToMs tElab tIr,
         emitMs := nsToMs tIr tEnd, totalMs := nsToMs t0 tEnd
       }
+  if let (some smPath, some man) := (req.secretManifestPath?, manifest?) then
+    IO.FS.writeFile smPath (man.renderJson ++ "\n")
   let tEmit ← IO.monoNanosNow
 
   let mut tLink := tEmit
@@ -477,6 +494,7 @@ private def parseClientArgs (args : List String) (req : CompileRequest := {}) :
   | "--no-main" :: rest => parseClientArgs rest { req with emitMain := false }
   | "--visibility" :: "hidden" :: rest => parseClientArgs rest { req with hiddenVisibility := true }
   | "--wipe-hook" :: w :: rest => parseClientArgs rest { req with wipeHook? := some w }
+  | "--secret-manifest" :: p :: rest => parseClientArgs rest { req with secretManifestPath? := some p }
   | "ping" :: [] => .ok { req with cmd := "ping" }
   | "clear" :: [] => .ok { req with cmd := "clear" }
   | "quit" :: [] | "shutdown" :: [] => .ok { req with cmd := "quit" }

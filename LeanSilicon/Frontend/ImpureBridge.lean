@@ -51,6 +51,10 @@ private structure LowerState where
   stackCtorMap : Array (FVarId × Nat × CtorInfo × Nat × Bool) := #[]
   /-- Stack-allocated secret constructors already explicitly wiped via `.dec`/`.del`. -/
   wipedStackFVars : Array FVarId := #[]
+  /-- Heap `@[secret]` constructor wipe metadata (`LeanCompat.collectSecretWipeMapCompat`). -/
+  secretWipeMap : Std.HashMap FVarId LeanCompat.SecretWipeInfoCompat := {}
+  /-- `FVarId`s proven public in a `@[secret]` function (seeded from `@pub` params & constants). -/
+  pubFVars : Array FVarId := #[]
   /-- Map join point `FVarId` -> `(blockId, paramVRegs)`. -/
   jpMap : Array (FVarId × BlockId × Array VReg) := #[]
   stackSlots : Array StackSlot := #[]
@@ -2031,7 +2035,8 @@ private def lowerBuiltinFap? (dst : VReg) (fn : Name) (argVRegs : Array VReg) :
   | `UInt64.shiftLeft | `USize.shiftLeft => bin .shl
   | `UInt64.shiftRight | `USize.shiftRight => bin .lshr
   | `UInt64.complement | `USize.complement => un .not
-  | `UInt64.decEq | `USize.decEq | `UInt64.beq | `USize.beq => bin .eq
+  | `UInt64.decEq | `USize.decEq | `UInt64.beq | `USize.beq
+  | `instDecidableEqUInt64 | `instDecidableEqUSize => bin .eq
   | `UInt64.decLt | `USize.decLt => bin .ult
   | `UInt64.decLe | `USize.decLe => bin .ule
   -- UInt32 / UInt16 / UInt8 / Bool
@@ -2043,7 +2048,7 @@ private def lowerBuiltinFap? (dst : VReg) (fn : Name) (argVRegs : Array VReg) :
   | `UInt32.xor => bin .xor
   | `UInt32.shiftLeft => truncAfter .shl .w32
   | `UInt32.shiftRight => bin .lshr
-  | `UInt32.decEq | `UInt32.beq => bin .eq
+  | `UInt32.decEq | `UInt32.beq | `instDecidableEqUInt32 => bin .eq
   | `UInt32.decLt => bin .ult
   | `UInt32.decLe => bin .ule
   | `UInt16.add => truncAfter .add .w16
@@ -2051,13 +2056,13 @@ private def lowerBuiltinFap? (dst : VReg) (fn : Name) (argVRegs : Array VReg) :
   | `UInt16.land => bin .and
   | `UInt16.lor => bin .or
   | `UInt16.xor => bin .xor
-  | `UInt16.decEq | `UInt16.beq => bin .eq
+  | `UInt16.decEq | `UInt16.beq | `instDecidableEqUInt16 => bin .eq
   | `UInt8.add => truncAfter .add .w8
   | `UInt8.sub => truncAfter .sub .w8
   | `UInt8.land => bin .and
   | `UInt8.lor => bin .or
   | `UInt8.xor => bin .xor
-  | `UInt8.decEq | `UInt8.beq => bin .eq
+  | `UInt8.decEq | `UInt8.beq | `instDecidableEqUInt8 | `instDecidableEqBool => bin .eq
   | `UInt8.decLt => bin .ult
   | `UInt8.decLe => bin .ule
   | `Bool.and => bin .and
@@ -2701,7 +2706,7 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
       let st ← get
       let scalarBytes := 8 * info.usize + info.ssize
       let totalBytes := 8 + 8 * info.size + scalarBytes
-      if LeanCompat.isStackLocalLet decl || (st.fnSecret && info.size == 0) then
+      if LeanCompat.isStackLocalLet decl || (!LeanCompat.hasStackLocalSupport && st.fnSecret && info.size == 0) then
         let isSec := st.fnSecret || LeanCompat.isSecretCtor env info.name
         let slotId ← allocStackSlot totalBytes 8 isSec
         modify fun s => {
@@ -2892,6 +2897,7 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
         return
     | _, _ => pure ()
     lowerLetValue decl (decl.fvarId == rv)
+    recordPubLetIfPure decl
     let r ← lookupFVar rv
     emitScopeExitSecretWipes
     finishBlock (.ret (some r))
@@ -2903,6 +2909,7 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
         codeNeedsMaterialization env #[decl.fvarId] k
       | _ => true
     lowerLetValue decl needsMat
+    recordPubLetIfPure decl
     lowerCode k
   | .sset fv i offset y ty k _ =>
     let base ← lookupFVar fv
@@ -2940,6 +2947,9 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
           emitDec child true
         if isSec then
           emitSecretStackWipe fv base totalBytes
+      else if let some wipeInfo := (← get).secretWipeMap[fv]? then
+        let v ← lookupFVar fv
+        emitHeapSecretWipe v wipeInfo (alreadyReleasedObjs := false)
       else if !(← isUnmaterializedLazyStr fv) then
         let v ← lookupFVar fv
         emitDec v check
@@ -2949,6 +2959,9 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
       if isSec then
         let base ← lookupFVar fv
         emitSecretStackWipe fv base totalBytes
+    else if let some wipeInfo := (← get).secretWipeMap[fv]? then
+      let v ← lookupFVar fv
+      emitHeapSecretWipe v wipeInfo (alreadyReleasedObjs := true)
     else if !(← isUnmaterializedLazyStr fv) then
       let v ← lookupFVar fv
       emitDel v
@@ -3026,6 +3039,7 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
           pure (#[], b)
     -- Restore dispatch block cursor and emit branch cascade
     modify fun st => { st with curBlock := savedBlk, curParams := savedParams, curInstrs := savedInstrs }
+    let isPubBranch := (← get).fnSecret && (← get).pubFVars.contains cs.discr
     if testAlts.isEmpty then
       finishBlock (.jmp fallbackBid #[])
     else
@@ -3035,10 +3049,104 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
         let nextElse ← if isLast then pure fallbackBid else freshBlockId
         let kReg ← emitConst (UInt64.ofNat cidx)
         let cmpReg ← emitBin .eq discr kReg
-        finishBlock (.br cmpReg tgtBid #[] nextElse #[] false)
+        finishBlock (.br cmpReg tgtBid #[] nextElse #[] isPubBranch)
         if !isLast then
           startBlock nextElse
 where
+  recordPubLetIfPure (decl : LetDecl .impure) : LowerM Unit := do
+    let st ← get
+    if !st.fnSecret then return
+    let isPubFVar (x : FVarId) : Bool := st.pubFVars.contains x
+    let isPubArg : Arg .impure → Bool
+      | .fvar x => isPubFVar x
+      | .erased | .type .. => true
+    let isPub := match decl.value with
+      | .lit .. | .erased => true
+      | .fvar x _ | .box _ x _ | .unbox x _ | .isShared x _ => isPubFVar x
+      | .oproj _ x _ | .uproj _ x _ | .sproj _ _ x _ =>
+        isPubFVar x && !st.secretWipeMap.contains x
+      | .ctor info args _ =>
+        !LeanCompat.isSecretCtor st.env info.name && args.all isPubArg
+      | .fap fn args _ =>
+        !LeanCompat.isSecretDecl st.env fn && args.all isPubArg
+      | _ => false
+    if isPub then
+      modify fun (s : LowerState) => { s with pubFVars := s.pubFVars.push decl.fvarId }
+  emitHeapSecretCtorWipe (v : VReg) (cw : LeanCompat.SecretCtorWipeCompat)
+      (alreadyReleasedObjs : Bool) : LowerM Unit := do
+    let info := cw.info
+    if !alreadyReleasedObjs && info.size > 0 then
+      let mut handledSlots : Array Nat := #[]
+      for (slotIdx, _, leafChildInfo?) in cw.secretChildren do
+        handledSlots := handledSlots.push slotIdx
+        let off : Int32 := Int32.ofInt (Int.ofNat (8 + 8 * slotIdx))
+        let child ← emitLoad .w64 v off
+        match leafChildInfo? with
+        | some childInfo =>
+          let rc32 ← emitLoad .w32 child 0
+          let one ← emitConst 1
+          let isExcl ← emitBin .eq rc32 one
+          let thenBid ← freshBlockId
+          let elseBid ← freshBlockId
+          let joinBid ← freshBlockId
+          finishBlock (.br isExcl thenBid #[] elseBid #[] true)
+          startBlock thenBid
+          for ci in [0 : childInfo.size] do
+            let cObj ← emitLoad .w64 child (Int32.ofInt (Int.ofNat (8 + 8 * ci)))
+            emitDec cObj true
+          let childPayload := 8 * (childInfo.size + childInfo.usize) + childInfo.ssize
+          if childPayload > 0 then
+            pushInstr (.memZero child childPayload 8)
+          pushInstr (.call none "lean_free_object" #[child])
+          finishBlock (.jmp joinBid #[])
+          startBlock elseBid
+          emitDec child false
+          finishBlock (.jmp joinBid #[])
+          startBlock joinBid
+        | none =>
+          emitDec child true
+        let boxZero ← emitConst 1
+        pushInstr (.store .w64 v off boxZero)
+      for i in [0 : info.size] do
+        if !handledSlots.contains i then
+          let child ← emitLoad .w64 v (Int32.ofInt (Int.ofNat (8 + 8 * i)))
+          emitDec child true
+    let payloadBytes := 8 * (info.size + info.usize) + info.ssize
+    if payloadBytes > 0 then
+      -- Explicit zero-stores directly at `[v + 8 .. v + 8 + payloadBytes)` before `lean_free_object`,
+      -- matching `lean_wipe_free_ctor` so `lean-bincheck` tracks every wiped byte via `objPtr`.
+      pushInstr (.memZero v payloadBytes 8)
+    pushInstr (.call none "lean_free_object" #[v])
+  emitHeapSecretWipe (v : VReg) (wipeInfo : LeanCompat.SecretWipeInfoCompat)
+      (alreadyReleasedObjs : Bool) : LowerM Unit := do
+    match wipeInfo with
+    | .single cw =>
+      emitHeapSecretCtorWipe v cw alreadyReleasedObjs
+    | .multi _ hasScalar refCtors =>
+      if refCtors.isEmpty then return
+      let emitSwitch : LowerM Unit := do
+        let tag ← emitLoad .w8 v 7
+        let joinBid ← freshBlockId
+        for h : idx in 0...refCtors.size do
+          let cw := refCtors[idx]
+          let cidxV ← emitConst (UInt64.ofNat cw.info.cidx)
+          let cmp ← emitBin .eq tag cidxV
+          let matchBid ← freshBlockId
+          let nextBid ← if idx + 1 == refCtors.size then pure joinBid else freshBlockId
+          finishBlock (.br cmp matchBid #[] nextBid #[] true)
+          startBlock matchBid
+          emitHeapSecretCtorWipe v cw alreadyReleasedObjs
+          finishBlock (.jmp joinBid #[])
+          if idx + 1 < refCtors.size then
+            startBlock nextBid
+        startBlock joinBid
+      if hasScalar then
+        let isScal ← emitIsScalar v
+        let zeroV ← emitConst 0
+        let isRef ← emitBin .eq isScal zeroV
+        emitIfDo isRef true emitSwitch
+      else
+        emitSwitch
   emitSecretStackWipe (fv : FVarId) (base : VReg) (totalBytes : Nat) : LowerM Unit := do
     pushInstr (.memZero base totalBytes)
     let st ← get
@@ -3085,6 +3193,18 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
     | .code c => pure c
     | .extern _ => return .error s!"{decl.name} is an extern declaration (no LCNF body)"
   let isSec := LeanCompat.isSecretDecl env decl.name
+  let pubFlags? ← if isSec then LeanCompat.getSecretParamPub? decl.name else pure none
+  let secretWipeMap ←
+    if isSec || !isBoxedName decl.name then
+      LeanCompat.collectSecretWipeMapCompat decl code
+    else
+      pure {}
+  let mut initPubFVars : Array FVarId := #[]
+  if isSec then
+    for h : i in 0...decl.params.size do
+      let p := decl.params[i]
+      if p.type.isErased || (pubFlags?.bind (·[i]?)).getD false then
+        initPubFVars := initPubFVars.push p.fvarId
   let psNoVoid := decl.params.filter (!·.type.isVoid)
   let useBoxedArrayAbi := psNoVoid.size > 16 && isBoxedName decl.name
   let useTco := !useBoxedArrayAbi && !psNoVoid.isEmpty && hasSelfTailCall decl.name code
@@ -3094,6 +3214,8 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
     selfLoopBlock? := if useTco then some 1 else none
     fnSecret := isSec
     wipeHook? := wipeHook?
+    secretWipeMap
+    pubFVars := initPubFVars
     nextBlock := if useTco then 2 else 1
   }
   let (res, st) ← ((do
@@ -3152,18 +3274,18 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
     let mut secretParams : Array VReg := #[]
     let mut secretPtrParams : Array VReg := #[]
     if isSec && !useBoxedArrayAbi then
-      let pubFlags? ← LeanCompat.getSecretParamPub? decl.name
-      let mut pIdx := 0
-      for (p, vr) in psNoVoid.zip params do
-        let isPub := match pubFlags? with
-          | some arr => arr[pIdx]?.getD false
-          | none => false
-        if !isPub then
-          if p.type.isObj then
-            secretPtrParams := secretPtrParams.push vr
-          else
-            secretParams := secretParams.push vr
-        pIdx := pIdx + 1
+      let mut nonVoidIdx := 0
+      for h : origIdx in 0...decl.params.size do
+        let p := decl.params[origIdx]
+        if p.type.isVoid then continue
+        if let some vr := params[nonVoidIdx]? then
+          let isPub := p.type.isErased || (pubFlags?.bind (·[origIdx]?)).getD false
+          if !isPub then
+            if p.type.isObj then
+              secretPtrParams := secretPtrParams.push vr
+            else
+              secretParams := secretParams.push vr
+        nonVoidIdx := nonVoidIdx + 1
     return .ok {
       name := decl.name.toString
       symbol := sym
@@ -4001,9 +4123,50 @@ private def lowerDeclsToLowIRModule (modName : Name) (localDecls : Array (Decl .
           | .ok fn => funcs := funcs.push fn
           | .error e => return .error s!"while lowering {decl.name}: {e}"
       else
-        match ← lowerImpureDecl decl (wipeHook? := wipeHook?) with
-        | .ok fn => funcs := funcs.push fn
-        | .error e => return .error s!"while lowering {decl.name}: {e}"
+        let scrubBytes? :=
+          if !isBoxedName decl.name then
+            LeanCompat.getSecretScrubBytes? env decl.name
+          else
+            none
+        match scrubBytes? with
+        | some scrubBytes =>
+          let bodySym := sym ++ "___secret_body"
+          match ← lowerImpureDecl decl (overrideSymbol? := some bodySym)
+              (overrideExported? := some false) (wipeHook? := wipeHook?) with
+          | .ok bodyFn =>
+            funcs := funcs.push bodyFn
+            let n := bodyFn.params.size
+            let wrapParams := Array.range n
+            let remapVReg (v : VReg) : Option VReg := bodyFn.params.idxOf? v
+            let wrapSecretParams := bodyFn.secretParams.filterMap remapVReg
+            let wrapSecretPtrParams := bodyFn.secretPtrParams.filterMap remapVReg
+            let resReg : VReg := n
+            let scrubSzReg : VReg := n + 1
+            let wrapInstrs : Array Instr := #[
+              .call (some resReg) bodySym wrapParams bodyFn.paramTys bodyFn.retTy,
+              .const scrubSzReg (UInt64.ofNat scrubBytes),
+              .call none "lean_scrub_stack" #[scrubSzReg] #[] .int
+            ]
+            let wrapFn : LowIR.Func := {
+              name := decl.name.toString
+              symbol := sym
+              exported := true
+              params := wrapParams
+              paramTys := bodyFn.paramTys
+              retTy := bodyFn.retTy
+              stackSlots := #[]
+              blocks := #[{ id := 0, params := #[], instrs := wrapInstrs, term := .ret (some resReg) }]
+              secret := true
+              secretParams := wrapSecretParams
+              secretPtrParams := wrapSecretPtrParams
+              noAlloc := true
+            }
+            funcs := funcs.push wrapFn
+          | .error e => return .error s!"while lowering {decl.name}: {e}"
+        | none =>
+          match ← lowerImpureDecl decl (wipeHook? := wipeHook?) with
+          | .ok fn => funcs := funcs.push fn
+          | .error e => return .error s!"while lowering {decl.name}: {e}"
 
   funcs := applyWeakSyms (applyHfaOverrides funcs hfaSpecs) weakSyms
 
@@ -4053,19 +4216,42 @@ private def lowerDeclsToLowIRModule (modName : Name) (localDecls : Array (Decl .
   return .ok { name := modName.toString, globals, funcs }
 
 /-- Compile an imported module's declarations (and ALL transitive local helpers, `_boxed` wrappers,
+    `_closed_*` terms, `SimpleGroundExpr`s, and module initializer) into a `LowIR.Module`, also
+    returning the collected `Decl .impure` array for `.secret.json` manifest generation. -/
+def compileModuleToLowIRWithDecls (modName : Name) (targetDecls : Array Name)
+    (emitInit : Bool := true) (wipeHook? : Option String := none) (emitMain : Bool := false)
+    (skipBoxed : Bool := false) : CoreM (Except String (LowIR.Module × Array (Decl .impure))) := do
+  let localDecls ← LeanCompat.compileAndCollectLocalDecls modName targetDecls skipBoxed
+  match ← lowerDeclsToLowIRModule modName localDecls emitInit wipeHook? emitMain false skipBoxed with
+  | .ok m => return .ok (m, localDecls)
+  | .error e => return .error e
+
+/-- Compile an imported module's declarations (and ALL transitive local helpers, `_boxed` wrappers,
     `_closed_*` terms, `SimpleGroundExpr`s, and module initializer) into a `LowIR.Module`. -/
 def compileModuleToLowIR (modName : Name) (targetDecls : Array Name)
     (emitInit : Bool := true) (wipeHook? : Option String := none) (emitMain : Bool := false)
     (skipBoxed : Bool := false) : CoreM (Except String LowIR.Module) := do
-  let localDecls ← LeanCompat.compileAndCollectLocalDecls modName targetDecls skipBoxed
-  lowerDeclsToLowIRModule modName localDecls emitInit wipeHook? emitMain false skipBoxed
+  match ← compileModuleToLowIRWithDecls modName targetDecls emitInit wipeHook? emitMain skipBoxed with
+  | .ok (m, _) => return .ok m
+  | .error e => return .error e
+
+/-- Compile the already-elaborated current module (e.g. after `Elab.runFrontend` on a `.lean`
+    source file) into a `LowIR.Module`, also returning the collected `Decl .impure` array. -/
+def compileCurrentModuleToLowIRWithDecls (modName : Name) (targetDecls : Array Name)
+    (emitInit : Bool := true) (wipeHook? : Option String := none) (emitMain : Bool := true)
+    (skipBoxed : Bool := false) : CoreM (Except String (LowIR.Module × Array (Decl .impure))) := do
+  let localDecls ← LeanCompat.collectCurrentModuleLocalDecls targetDecls skipBoxed
+  match ← lowerDeclsToLowIRModule modName localDecls emitInit wipeHook? emitMain true skipBoxed with
+  | .ok m => return .ok (m, localDecls)
+  | .error e => return .error e
 
 /-- Compile the already-elaborated current module (e.g. after `Elab.runFrontend` on a `.lean`
     source file) into a `LowIR.Module`, without re-running `LCNF.main`. -/
 def compileCurrentModuleToLowIR (modName : Name) (targetDecls : Array Name)
     (emitInit : Bool := true) (wipeHook? : Option String := none) (emitMain : Bool := true)
     (skipBoxed : Bool := false) : CoreM (Except String LowIR.Module) := do
-  let localDecls ← LeanCompat.collectCurrentModuleLocalDecls targetDecls skipBoxed
-  lowerDeclsToLowIRModule modName localDecls emitInit wipeHook? emitMain true skipBoxed
+  match ← compileCurrentModuleToLowIRWithDecls modName targetDecls emitInit wipeHook? emitMain skipBoxed with
+  | .ok (m, _) => return .ok m
+  | .error e => return .error e
 
 end LeanSilicon.Frontend.ImpureBridge
