@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   lnpp:
-    runs-on: macos-15
+    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'macos-15') || vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,14 +30,19 @@ jobs:
       - name: elan and the toolchain lean-toolchain names
         run: |
           set -euo pipefail
-          ELAN_INIT="$(mktemp)"
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
-          printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
-          sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
-          rm -f "$ELAN_INIT"
+          if ! command -v elan >/dev/null && [ ! -x "$HOME/.elan/bin/elan" ]; then
+            ELAN_INIT="$(mktemp)"
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
+            printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
+            sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
+            rm -f "$ELAN_INIT"
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
-          "$HOME/.elan/bin/lean" --version
+          ELAN="$(command -v elan || echo "$HOME/.elan/bin/elan")"
+          t="$(cat lean-toolchain)"
+          have="$("$ELAN" toolchain list)"
+          awk '{print $1}' <<< "$have" | grep -qxF "$t" || "$ELAN" toolchain install "$t"
+          "$(dirname "$ELAN")/lean" --version
       - name: lake build
         run: lake build
       - name: lean-silicon-test
@@ -50,7 +55,7 @@ jobs:
         run: scripts/run-mini-rt-test.sh
 
   v435:
-    runs-on: macos-15
+    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'macos-15') || vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,13 +64,18 @@ jobs:
       - name: elan
         run: |
           set -euo pipefail
-          ELAN_INIT="$(mktemp)"
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
-          printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
-          sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
-          rm -f "$ELAN_INIT"
+          if ! command -v elan >/dev/null && [ ! -x "$HOME/.elan/bin/elan" ]; then
+            ELAN_INIT="$(mktemp)"
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
+            printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
+            sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
+            rm -f "$ELAN_INIT"
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.35.0
+          ELAN="$(command -v elan || echo "$HOME/.elan/bin/elan")"
+          t="leanprover/lean4:v4.35.0"
+          have="$("$ELAN" toolchain list)"
+          awk '{print $1}' <<< "$have" | grep -qxF "$t" || "$ELAN" toolchain install "$t"
       - name: The CLI against v4.35.0
         run: |
           scripts/build-v435.sh

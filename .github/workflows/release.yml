@@ -19,7 +19,7 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-latest
           - target: darwin-arm64
-            os: macos-15
+            os: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -31,18 +31,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ELAN_INIT="$(mktemp)"
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
-          if command -v sha256sum >/dev/null 2>&1; then
-            printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | sha256sum -c -
-          else
-            printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
+          if ! command -v elan >/dev/null && [ ! -x "$HOME/.elan/bin/elan" ]; then
+            ELAN_INIT="$(mktemp)"
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | sha256sum -c -
+            else
+              printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
+            fi
+            sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
+            rm -f "$ELAN_INIT"
           fi
-          sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
-          rm -f "$ELAN_INIT"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
-          "$HOME/.elan/bin/lean" --version
+          ELAN="$(command -v elan || echo "$HOME/.elan/bin/elan")"
+          t="$(cat lean-toolchain)"
+          have="$("$ELAN" toolchain list)"
+          awk '{print $1}' <<< "$have" | grep -qxF "$t" || "$ELAN" toolchain install "$t"
+          "$(dirname "$ELAN")/lean" --version
 
       - name: Build lean-silicon and leand
         shell: bash
@@ -62,6 +67,7 @@ jobs:
             VERSION="dev-${GITHUB_SHA::7}"
           fi
           STAGE="lean-silicon-${VERSION}-${TARGET}"
+          rm -rf dist
           mkdir -p "dist/${STAGE}/bin"
           cp .lake/build/bin/lean-silicon "dist/${STAGE}/bin/lean-silicon"
           cp .lake/build/bin/leand "dist/${STAGE}/bin/leand"
