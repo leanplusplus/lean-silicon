@@ -16,6 +16,7 @@ import LeanSilicon.Target.ARM64.Emit
 import LeanSilicon.Object.ELF64
 import LeanSilicon.Object.MachO64
 import LeanSilicon.Frontend.LeanCompat
+import LeanSilicon.Frontend.SecretManifest
 import LeanSilicon.Frontend.ImpureBridge
 import LeanSilicon.Frontend.MiniLower
 import LeanSilicon.Runtime.MiniRt

@@ -911,21 +911,22 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
         out := out ++ storeFpPhys 0#5 (fpPhysOfVReg fr d)
       else
         out := out ++ storePhys scratch0 (physOfVReg fr d)
-  | .memZero addr bytes =>
+  | .memZero addr bytes baseOff =>
     out := out ++ loadPhys scratch1 (physOfVReg fr addr)
     out := out.push (.instr (xorRR64 scratch0 scratch0))
+    let baseI := baseOff.toInt
     let mut off : Nat := 0
     while off + 8 <= bytes do
-      out := out.push (.instr (storeMem .w64 scratch1 (Int.ofNat off) scratch0))
+      out := out.push (.instr (storeMem .w64 scratch1 (baseI + Int.ofNat off) scratch0))
       off := off + 8
     while off + 4 <= bytes do
-      out := out.push (.instr (storeMem .w32 scratch1 (Int.ofNat off) scratch0))
+      out := out.push (.instr (storeMem .w32 scratch1 (baseI + Int.ofNat off) scratch0))
       off := off + 4
     while off + 2 <= bytes do
-      out := out.push (.instr (storeMem .w16 scratch1 (Int.ofNat off) scratch0))
+      out := out.push (.instr (storeMem .w16 scratch1 (baseI + Int.ofNat off) scratch0))
       off := off + 2
     while off < bytes do
-      out := out.push (.instr (storeMem .w8 scratch1 (Int.ofNat off) scratch0))
+      out := out.push (.instr (storeMem .w8 scratch1 (baseI + Int.ofNat off) scratch0))
       off := off + 1
   | .atomicSub32 addr val =>
     out := out ++ loadPhys scratch1 (physOfVReg fr addr)

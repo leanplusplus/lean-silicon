@@ -449,14 +449,14 @@ private def emitUnOp (op : UnOp) (dst src : Reg) : Array ArmItem :=
   | .sext .w64 | .sext .f64 => if dst == src then #[] else #[.instr (movReg dst src)]
   | _ => #[]
 
-private def emitMemZero (baseReg : Reg) (sizeBytes : Nat) : Array ArmItem := Id.run do
+private def emitMemZero (baseReg : Reg) (sizeBytes : Nat) (baseOff : Int := 0) : Array ArmItem := Id.run do
   let mut out : Array ArmItem := #[]
   let nWords := sizeBytes / 8
   for i in [:nWords] do
-    out := out ++ storeMem .X64 .xzr baseReg (Int.ofNat (i * 8)) scratch3
+    out := out ++ storeMem .X64 .xzr baseReg (baseOff + Int.ofNat (i * 8)) scratch3
   let remStart := nWords * 8
   for off in [remStart : sizeBytes] do
-    out := out ++ storeMem .B8 .xzr baseReg (Int.ofNat off) scratch3
+    out := out ++ storeMem .B8 .xzr baseReg (baseOff + Int.ofNat off) scratch3
   return out
 
 private def emitEpilogue (fn : LowIR.Func) (fl : ArmFrameLayout)
@@ -991,9 +991,9 @@ def lowerArmFunc (fn : LowIR.Func) : LoweredArmFunc := Id.run do
           out := out ++ loadFpLoc fl fpScratch0 (fpAlloc.locOf src) ++ storeFpLoc fl (fpAlloc.locOf dst) fpScratch0
         else
           out := out ++ loadLoc fl scratch0 (alloc.locOf src) ++ storeLoc fl (alloc.locOf dst) scratch0
-      | .memZero addr sizeBytes =>
+      | .memZero addr sizeBytes baseOff =>
         out := out ++ loadLoc fl scratch0 (alloc.locOf addr)
-        out := out ++ emitMemZero scratch0 sizeBytes
+        out := out ++ emitMemZero scratch0 sizeBytes baseOff.toInt
       | .call dst? sym args argTys retTy =>
         if fastOpt then
           if let some d := dst? then blkConsts := blkConsts.erase d

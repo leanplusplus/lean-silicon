@@ -147,8 +147,8 @@ inductive Instr where
       (argTys : Array ValTy := #[]) (retTy : ValTy := .int)
   /-- Constant-time value barrier: semantic identity, opaque to optimizers. -/
   | ctBarrier (dst src : VReg)
-  /-- Explicit zeroization of `bytes` bytes at `addr` (never dead-store eliminated). -/
-  | memZero (addr : VReg) (bytes : Nat)
+  /-- Explicit zeroization of `bytes` bytes at `addr + offset` (never dead-store eliminated). -/
+  | memZero (addr : VReg) (bytes : Nat) (offset : Int32 := 0)
   /-- Atomic 32-bit memory subtract `*(uint32_t*)addr -= (uint32_t)val` (for MT Lean RC inc). -/
   | atomicSub32 (addr : VReg) (val : VReg)
   /-- Atomic 32-bit fetch-add: `old = *(uint32_t*)addr; *(uint32_t*)addr = old + (uint32_t)val; dst = zext(old)`. -/
@@ -196,7 +196,7 @@ def Instr.useRegs : Instr → Array VReg
   | .const .. | .fconst .. | .stackAddr .. | .globalAddr .. | .strAddr ..
   | .memBarrier .. | .hwPause | .hwWfi | .hwWfe | .hwSev | .hwTimer .. | .armSysRegRead .. | .x86HasRdrand .. | .trap .. => #[]
   | .copy _ s | .un _ _ s | .ctBarrier _ s | .armSysRegWrite _ s => #[s]
-  | .load _ _ a _ | .volatileLoad _ _ a _ | .memZero a _ | .x86RdrandTry _ a => #[a]
+  | .load _ _ a _ | .volatileLoad _ _ a _ | .memZero a _ _ | .x86RdrandTry _ a => #[a]
   | .bin _ _ l r | .atomicSub32 l r | .atomicFetchAdd32 _ l r | .atomicXchg32 _ l r => #[l, r]
   | .select _ c t f => #[c, t, f]
   | .store _ a _ v | .volatileStore _ a _ v => #[a, v]
