@@ -1,0 +1,70 @@
+name: ci
+# lean-silicon against the toolchain `lean-toolchain` names (a leanplusplus/lean4 release), and its CLI against
+# upstream leanprover/lean4:v4.35.0, which the apps still on stock Lean build with (scripts/build-v435.sh).
+#
+#   lnpp   lake build (the library, the CLI, leand, the test suite, and the kernel-checked CtEq4Proof);
+#          lean-silicon-test (the ISA simulations on Rattle's X86 and DeepMind's Arm64, writing the objects below);
+#          the ARM64 Mach-O objects linked against the toolchain's libleanshared and run on the runner
+#   v4.35  the CLI built against v4.35.0
+#
+# Not run here: the QEMU x86-64 test (needs qemu-system-x86_64 and the toolchain's bundled ld.lld) and the
+# silo-el2 test (needs a silo-el2 checkout beside this one).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  lnpp:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: elan and the toolchain lean-toolchain names
+        run: |
+          set -euo pipefail
+          ELAN_INIT="$(mktemp)"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
+          printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
+          sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
+          rm -f "$ELAN_INIT"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+          "$HOME/.elan/bin/lean" --version
+      - name: lake build
+        run: lake build
+      - name: lean-silicon-test
+        run: |
+          mkdir -p build
+          lake env .lake/build/bin/lean-silicon-test
+      - name: The ARM64 objects against the toolchain's libleanshared, on this Mac
+        run: scripts/run-macos-arm64-test.sh
+
+  v435:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: elan
+        run: |
+          set -euo pipefail
+          ELAN_INIT="$(mktemp)"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh -o "$ELAN_INIT"
+          printf '4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264  %s\n' "$ELAN_INIT" | shasum -a 256 -c -
+          sh "$ELAN_INIT" -y --default-toolchain none --no-modify-path
+          rm -f "$ELAN_INIT"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.35.0
+      - name: The CLI against v4.35.0
+        run: |
+          scripts/build-v435.sh
+          test -x build/v435/lean-silicon

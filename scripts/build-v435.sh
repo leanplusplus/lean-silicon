@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Build `lean-silicon` CLI against upstream `leanprover/lean4:v4.35.0` (for MailVault v3, Winnow,
 # DeskPilot, Coffer, etc.) into `build/v435/lean-silicon` without disturbing the primary
-# `lean4-stack-v4` `.lake` cache.
+# `.lake` cache (built with the toolchain lean-toolchain names).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
