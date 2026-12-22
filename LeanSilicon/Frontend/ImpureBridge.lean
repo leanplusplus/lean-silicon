@@ -2381,6 +2381,69 @@ private def lowerLsIntrinsic? (dst : VReg) (cfn : String)
     else throw "__ls_objc_send_hfa4_ret_f64 expects 3 args"
   | _ => return none
 
+/-- Parse a single inline `@[extern c inline "..."]` argument token:
+    - `#<k>` (1-indexed argument in `rawRegs`)
+    - `lean_box(<n>)` (tagged scalar literal `((n <<< 1) ||| 1)`)
+    - decimal integer literal `<n>` -/
+private def evalInlineCArg? (tok : String) (rawRegs : Array VReg) : LowerM (Option VReg) := do
+  let s := tok.trimAscii.toString
+  if s.startsWith "#" then
+    let idxStr := (s.drop 1).toString.trimAscii.toString
+    match idxStr.toNat? with
+    | some k =>
+      if k >= 1 && k - 1 < rawRegs.size then
+        return some rawRegs[k - 1]!
+      else
+        return none
+    | none => return none
+  else if s.startsWith "lean_box(" && s.endsWith ")" then
+    let inner := ((s.drop "lean_box(".length).dropEnd 1).toString.trimAscii.toString
+    match inner.toNat? with
+    | some n =>
+      if n < (1 <<< 63) then
+        return some (← emitConst (UInt64.ofNat ((n <<< 1) ||| 1)))
+      else
+        return none
+    | none => return none
+  else
+    match s.toNat? with
+    | some n => return some (← emitConst (UInt64.ofNat n))
+    | none => return none
+
+/-- Lower supported inline `@[extern c inline "..."]` C patterns directly to LowIR:
+    - `#<k>` (argument copy, e.g. `#1`)
+    - `lean_box(<n>)` (e.g. `Lean.keepEffect`: `lean_box(0)`)
+    - `lean_apply_<m>(<a0>, ..., <am>)` (e.g. `Lean.effectThen`: `lean_apply_1(#4, lean_box(0))`) -/
+private def lowerInlineCPattern? (dst : VReg) (pat : String) (rawRegs : Array VReg) :
+    LowerM (Option Unit) := do
+  let p := pat.trimAscii.toString
+  if let some reg ← evalInlineCArg? p rawRegs then
+    pushInstr (.copy dst reg)
+    return some ()
+  if p.startsWith "lean_apply_" && p.endsWith ")" then
+    let afterPrefix := (p.drop "lean_apply_".length).toString
+    match afterPrefix.splitOn "(" with
+    | arityStr :: firstRest :: moreRest =>
+      let rest := "(".intercalate (firstRest :: moreRest)
+      match arityStr.toNat? with
+      | some arity =>
+        if arity >= 1 && arity <= 16 && rest.endsWith ")" then
+          let inner := (rest.dropEnd 1).toString.trimAscii.toString
+          let parts := (inner.splitOn ",").map (fun s => s.trimAscii.toString)
+          if parts.length == arity + 1 then
+            let mut argRegs : Array VReg := #[]
+            let mut ok := true
+            for part in parts do
+              match ← evalInlineCArg? part rawRegs with
+              | some r => argRegs := argRegs.push r
+              | none => ok := false; break
+            if ok then
+              pushInstr (.call (some dst) s!"lean_apply_{arity}" argRegs)
+              return some ()
+      | none => pure ()
+    | _ => pure ()
+  return none
+
 private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : LowerM Unit := do
   let env := (← get).env
   -- Fast-path lazy string literals / SimpleGroundExpr strings so `__ls_cstr`/`__ls_sym_addr`
@@ -2530,16 +2593,15 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
         let raw ← emitCallTyped cfn filtered argTysArg .int
         pushInstr (.un dst (.zext retW) raw)
     | some (.inline _ pat) =>
-      -- Handle common inline patterns from `Init` (e.g. `lean_uint*_` / `#1`)
+      -- Handle common inline patterns from `Init` (e.g. `lean_uint*_`, `#k`, `lean_box(0)`, `lean_apply_1(#4, lean_box(0))`)
       let mut rawRegs : Array VReg := #[]
       for a in args do
         rawRegs := rawRegs.push (← argToVReg a)
       if (← lowerBuiltinFap? dst fn rawRegs).isSome then
         return
-      if pat == "#1" && rawRegs.size >= 1 then
-        pushInstr (.copy dst rawRegs[0]!)
-      else
-        throw s!"unsupported inline @[extern] C pattern for {fn}: {pat}"
+      if (← lowerInlineCPattern? dst pat rawRegs).isSome then
+        return
+      throw s!"unsupported inline @[extern] C pattern for {fn}: {pat}"
     | _ =>
       let sym := LeanCompat.symbolNameOf env fn
       if args.isEmpty then
@@ -3970,6 +4032,18 @@ private def lowerDeclsToLowIRModule (modName : Name) (localDecls : Array (Decl .
       let steps := (LeanCompat.importInitFnNames env modName .all).map .importInit ++ runtimeDeclSteps
       globals := globals.push { name := guardSym, sizeBytes := 8, exported := false, align := 8 }
       funcs := funcs.push (buildModuleInitFunc modName allInitSym guardSym (some leanInitFn) steps)
+  else
+    let omittedSteps := runtimeDeclSteps ++ metaDeclSteps
+    if !omittedSteps.isEmpty then
+      let sampleSyms := (omittedSteps.extract 0 (min omittedSteps.size 5)).map fun
+        | .pureConst sym _ _ => sym
+        | .ioValInit sym _ _ => sym
+        | .ioUnitHook sym => sym
+        | .importInit sym => sym
+      let sampleList := ", ".intercalate sampleSyms.toList
+      let moreStr := if omittedSteps.size > 5 then s!", ... (+{omittedSteps.size - 5} more)" else ""
+      let expectedInit := if isMod then runtimeInitSym else allInitSym
+      IO.eprintln s!"warning: --no-init used on {modName}, which has {omittedSteps.size} non-trivial module initializer step(s) ({sampleList}{moreStr}); boxed constants and @[init] globals will remain NULL/uninitialized at runtime and dereferencing them will crash. Omit --no-init and call {expectedInit} at startup."
   if emitMain then
     if let some md := mainDecl? then
       let takesArgs := md.params.size == 2
