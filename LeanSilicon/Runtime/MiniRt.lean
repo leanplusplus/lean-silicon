@@ -671,6 +671,9 @@ private def miniObjectFuncs : Array Func := #[
     emitDecRef a true
     retV r,
 
+  mkFunc "lean_copy_sarray_nonlinear" 2 true fun p => do
+    retV (← callR "lean_copy_sarray" #[p[0]!, p[1]!]),
+
   mkFunc "lean_byte_array_copy" 1 true fun p => do
     let a := p[0]!
     retV (← callR "lean_copy_sarray" #[a, ← ld .w64 a 8]),

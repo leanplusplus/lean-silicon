@@ -218,4 +218,52 @@ inductive IntTree where
 @[noinline] def ioCompute (n : Nat) : IO Nat := do
   return fibNat n + listSum smallList
 
+/-! ### 10. Stack-allocated `PackedPair` & `for`/`let mut` loop tuples (`lean-silicon#9`, `#2`) -/
+
+structure PackedPair where
+  a : UInt64
+  b : UInt64
+
+structure PackedPairFlag where
+  a : UInt64
+  b : UInt64
+  flag : Bool
+
+@[noinline] def sumPackedPair (p : @& PackedPair) : UInt64 :=
+  p.a * 31 + p.b
+
+@[noinline] def sumPackedPairFlag (p : @& PackedPairFlag) : UInt64 :=
+  if p.flag then p.a * 31 + p.b else p.a + p.b * 31
+
+@[noinline] def testPackedPair (x y : UInt64) : UInt64 :=
+  let p1 : PackedPair := ⟨x, y⟩
+  let p2 : PackedPair := ⟨x ^^^ y, x + y⟩
+  sumPackedPair p1 + sumPackedPair p2 * 7
+
+@[noinline] def testPackedPairFlag (x y : UInt64) : UInt64 :=
+  let p1 : PackedPairFlag := ⟨x, y, true⟩
+  let p2 : PackedPairFlag := ⟨x + 1, y + 2, false⟩
+  sumPackedPairFlag p1 + sumPackedPairFlag p2
+
+@[noinline] def testTupleLoopBoxes (n : UInt64) : UInt64 := Id.run do
+  let mut maxLevel : UInt64 := 1
+  let mut maxCount : UInt64 := 2
+  let mut shift : UInt64 := 3
+  for i in [:n.toNat] do
+    let v := (maxLevel + maxCount + i.toUInt64) ^^^ shift
+    maxLevel := maxCount
+    maxCount := v
+    shift := shift + 5
+  return maxLevel + maxCount + shift
+
+set_option compiler.stackAlloc.allowRecursive true in
+@[noinline] def testPackedPairLoop (n x y : UInt64) : UInt64 := Id.run do
+  let mut acc : UInt64 := 0
+  let mut cur : UInt64 := x
+  for i in [:n.toNat] do
+    let p : PackedPair := ⟨cur + i.toUInt64, y ^^^ i.toUInt64⟩
+    acc := acc + sumPackedPair p
+    cur := cur + 1
+  return acc
+
 end LeanSilicon.Test.BoxedFixtures

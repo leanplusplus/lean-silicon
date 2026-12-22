@@ -25,3 +25,4 @@ supportInterpreter = true
 [[lean_exe]]
 name = "lean-silicon-test"
 root = "LeanSilicon.Test.Main"
+supportInterpreter = true

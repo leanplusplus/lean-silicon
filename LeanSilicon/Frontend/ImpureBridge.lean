@@ -55,6 +55,12 @@ private structure LowerState where
   secretWipeMap : Std.HashMap FVarId LeanCompat.SecretWipeInfoCompat := {}
   /-- `FVarId`s proven public in a `@[secret]` function (seeded from `@pub` params & constants). -/
   pubFVars : Array FVarId := #[]
+  /-- Whether static `@*` uniqueness fast paths are enabled for this declaration. -/
+  trackUnique : Bool := false
+  /-- `FVarId`s that appear in `.inc` or aliasing/sharing operations and must NOT use unique fast paths. -/
+  nonUniqueFVars : FVarIdSet := {}
+  /-- `FVarId`s statically proven unique (`@*`) and never `inc`'d/shared in this function. -/
+  uniqueFVars : Array FVarId := #[]
   /-- Map join point `FVarId` -> `(blockId, paramVRegs)`. -/
   jpMap : Array (FVarId × BlockId × Array VReg) := #[]
   stackSlots : Array StackSlot := #[]
@@ -225,6 +231,15 @@ private def lookupFVarType (fv : FVarId) : LowerM Expr := do
 private def lookupStackCtor? (fv : FVarId) : LowerM (Option (Nat × CtorInfo × Nat × Bool)) := do
   let st ← get
   return (st.stackCtorMap.reverse.find? (·.1 == fv)).map (·.2)
+
+private def isUniqueFVar (fv : FVarId) : LowerM Bool := do
+  let st ← get
+  return st.trackUnique && st.uniqueFVars.contains fv && !st.nonUniqueFVars.contains fv
+
+private def argIsUnique (a : Arg .impure) : LowerM Bool := do
+  match a with
+  | .fvar fv => isUniqueFVar fv
+  | _ => return false
 
 private def lookupJp (fv : FVarId) : LowerM (BlockId × Array VReg) := do
   let st ← get
@@ -470,8 +485,8 @@ private def emitThunkGet (t : VReg) : LowerM VReg := do
 
 set_option maxHeartbeats 800000 in
 /-- Lower `static inline` `lean.h` C externs into direct `LowIR` fast paths + `LEAN_EXPORT` cold fallbacks. -/
-private def lowerLeanCInline? (dst : VReg) (cfn : String) (args : Array VReg) :
-    LowerM (Option Bool) := do
+private def lowerLeanCInline? (dst : VReg) (cfn : String) (args : Array VReg)
+    (arg0Unique : Bool := false) : LowerM (Option Bool) := do
   let setRes (v : VReg) : LowerM (Option Bool) := do
     pushInstr (.copy dst v)
     return some true
@@ -1371,6 +1386,24 @@ private def lowerLeanCInline? (dst : VReg) (cfn : String) (args : Array VReg) :
       let b ← emitLoad .w8 ptr 24
       setRes b
     else throw "lean_byte_array_uget expects 2 args"
+  | "lean_byte_array_uget_uint16_le" =>
+    if h : args.size ≥ 2 then
+      let ptr ← emitBin .add args[0] args[1]
+      let v ← emitLoad .w16 ptr 24
+      setRes v
+    else throw "lean_byte_array_uget_uint16_le expects 2 args"
+  | "lean_byte_array_uget_uint32_le" =>
+    if h : args.size ≥ 2 then
+      let ptr ← emitBin .add args[0] args[1]
+      let v ← emitLoad .w32 ptr 24
+      setRes v
+    else throw "lean_byte_array_uget_uint32_le expects 2 args"
+  | "lean_byte_array_uget_uint64_le" =>
+    if h : args.size ≥ 2 then
+      let ptr ← emitBin .add args[0] args[1]
+      let v ← emitLoad .w64 ptr 24
+      setRes v
+    else throw "lean_byte_array_uget_uint64_le expects 2 args"
   | "lean_byte_array_fget" =>
     if h : args.size ≥ 2 then
       let idx ← emitUnboxTagged args[1]
@@ -1397,11 +1430,32 @@ private def lowerLeanCInline? (dst : VReg) (cfn : String) (args : Array VReg) :
     if h : args.size ≥ 3 then
       let arr := args[0]; let val := args[2]
       let idx ← if cfn == "lean_byte_array_fset" then emitUnboxTagged args[1] else pure args[1]
-      let r ← emitEnsureExclusiveSArray arr
+      let r ← if arg0Unique then pure arr else emitEnsureExclusiveSArray arr
       let ptr ← emitBin .add r idx
       pushInstr (.store .w8 ptr 24 val)
       setRes r
     else throw s!"{cfn} expects 3 args"
+  | "lean_byte_array_uset_uint16_le" =>
+    if h : args.size ≥ 3 then
+      let r ← if arg0Unique then pure args[0] else emitEnsureExclusiveSArray args[0]
+      let ptr ← emitBin .add r args[1]
+      pushInstr (.store .w16 ptr 24 args[2])
+      setRes r
+    else throw "lean_byte_array_uset_uint16_le expects 3 args"
+  | "lean_byte_array_uset_uint32_le" =>
+    if h : args.size ≥ 3 then
+      let r ← if arg0Unique then pure args[0] else emitEnsureExclusiveSArray args[0]
+      let ptr ← emitBin .add r args[1]
+      pushInstr (.store .w32 ptr 24 args[2])
+      setRes r
+    else throw "lean_byte_array_uset_uint32_le expects 3 args"
+  | "lean_byte_array_uset_uint64_le" =>
+    if h : args.size ≥ 3 then
+      let r ← if arg0Unique then pure args[0] else emitEnsureExclusiveSArray args[0]
+      let ptr ← emitBin .add r args[1]
+      pushInstr (.store .w64 ptr 24 args[2])
+      setRes r
+    else throw "lean_byte_array_uset_uint64_le expects 3 args"
   | "lean_byte_array_set" =>
     if h : args.size ≥ 3 then
       let arr := args[0]; let idxNat := args[1]; let val := args[2]
@@ -1978,9 +2032,9 @@ private def lowerLeanCInline? (dst : VReg) (cfn : String) (args : Array VReg) :
     else throw "lean_obj_tag expects 1 arg"
   | _ => return none
 
-/-- Lower a known Lean scalar / `CT.*` primitive full application into `LowIR.Instr`s. -/
-private def lowerBuiltinFap? (dst : VReg) (fn : Name) (argVRegs : Array VReg) :
-    LowerM (Option Bool) := do
+/-- Lower a known Lean scalar / `CT.*` / `ByteArray` primitive full application into `LowIR.Instr`s. -/
+private def lowerBuiltinFap? (dst : VReg) (fn : Name) (argVRegs : Array VReg)
+    (arg0Unique : Bool := false) : LowerM (Option Bool) := do
   let bin (op : BinOp) : LowerM (Option Bool) := do
     if h : argVRegs.size ≥ 2 then
       pushInstr (.bin dst op argVRegs[0] argVRegs[1]); return some true
@@ -2085,6 +2139,50 @@ private def lowerBuiltinFap? (dst : VReg) (fn : Name) (argVRegs : Array VReg) :
   | `UInt64.toUSize | `USize.toUInt64 =>
     if h : argVRegs.size ≥ 1 then pushInstr (.copy dst argVRegs[0]); return some true
     else throw s!"{fn} expects 1 arg"
+  -- Proof-carrying unboxed little-endian ByteArray loads/stores (direct match by Lean name,
+  -- including `._redArg` when lowered from a pure-Lean definition without `@[extern]`).
+  | `ByteArray.ugetUInt16LE | `ByteArray.ugetUInt16LE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      let ptr ← emitBin .add argVRegs[0] argVRegs[1]
+      pushInstr (.load dst .w16 ptr 24)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `ByteArray.ugetUInt32LE | `ByteArray.ugetUInt32LE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      let ptr ← emitBin .add argVRegs[0] argVRegs[1]
+      pushInstr (.load dst .w32 ptr 24)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `ByteArray.ugetUInt64LE | `ByteArray.ugetUInt64LE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      let ptr ← emitBin .add argVRegs[0] argVRegs[1]
+      pushInstr (.load dst .w64 ptr 24)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `ByteArray.usetUInt16LE | `ByteArray.usetUInt16LE._redArg =>
+    if h : argVRegs.size ≥ 3 then
+      let r ← if arg0Unique then pure argVRegs[0] else emitEnsureExclusiveSArray argVRegs[0]
+      let ptr ← emitBin .add r argVRegs[1]
+      pushInstr (.store .w16 ptr 24 argVRegs[2])
+      pushInstr (.copy dst r)
+      return some true
+    else throw s!"{fn} expects >= 3 args"
+  | `ByteArray.usetUInt32LE | `ByteArray.usetUInt32LE._redArg =>
+    if h : argVRegs.size ≥ 3 then
+      let r ← if arg0Unique then pure argVRegs[0] else emitEnsureExclusiveSArray argVRegs[0]
+      let ptr ← emitBin .add r argVRegs[1]
+      pushInstr (.store .w32 ptr 24 argVRegs[2])
+      pushInstr (.copy dst r)
+      return some true
+    else throw s!"{fn} expects >= 3 args"
+  | `ByteArray.usetUInt64LE | `ByteArray.usetUInt64LE._redArg =>
+    if h : argVRegs.size ≥ 3 then
+      let r ← if arg0Unique then pure argVRegs[0] else emitEnsureExclusiveSArray argVRegs[0]
+      let ptr ← emitBin .add r argVRegs[1]
+      pushInstr (.store .w64 ptr 24 argVRegs[2])
+      pushInstr (.copy dst r)
+      return some true
+    else throw s!"{fn} expects >= 3 args"
   | _ => return none
 
 private def closedTermOnceColdFn (ty : Expr) : String :=
@@ -2501,9 +2599,14 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
 
   let dst ← freshVReg
   bindFVar decl.fvarId dst decl.type
+  if LeanCompat.isUniqueLet decl then
+    modify fun st =>
+      if st.trackUnique && !st.nonUniqueFVars.contains decl.fvarId then
+        { st with uniqueFVars := st.uniqueFVars.push decl.fvarId }
+      else st
   match decl.value with
   | .lit lv =>
-    match lv with
+    match LeanCompat.toLitValueCompat lv with
     | .uint8 v  =>
       modify fun st => { st with constU64Map := st.constU64Map.push (decl.fvarId, v.toUInt64) }
       pushInstr (.const dst v.toUInt64)
@@ -2535,6 +2638,30 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
       let byteLen ← emitConst (UInt64.ofNat s.utf8ByteSize)
       let charLen ← emitConst (UInt64.ofNat s.length)
       pushInstr (.call (some dst) "lean_mk_string_unchecked" #[sPtr, byteLen, charLen])
+    | .byteArray bs =>
+      let totalBytes ← emitConst (UInt64.ofNat (24 + bs.size))
+      let arr ← emitCall "lean_alloc_object" #[totalBytes]
+      let one ← emitConst 1
+      let tag ← emitConst 248
+      let szV ← emitConst (UInt64.ofNat bs.size)
+      pushInstr (.store .w32 arr 0 one)
+      pushInstr (.store .w8 arr 6 one) -- elem_size = 1
+      pushInstr (.store .w8 arr 7 tag) -- LeanScalarArray
+      pushInstr (.store .w64 arr 8 szV)
+      pushInstr (.store .w64 arr 16 szV)
+      let mut off := 0
+      while off + 8 ≤ bs.size do
+        let mut w : UInt64 := 0
+        for k in [0:8] do
+          w := w ||| ((bs.get! (off + k)).toUInt64 <<< UInt64.ofNat (k * 8))
+        let wv ← emitConst w
+        pushInstr (.store .w64 arr (Int32.ofNat (24 + off)) wv)
+        off := off + 8
+      while off < bs.size do
+        let bv ← emitConst (bs.get! off).toUInt64
+        pushInstr (.store .w8 arr (Int32.ofNat (24 + off)) bv)
+        off := off + 1
+      pushInstr (.copy dst arr)
   | .erased =>
     pushInstr (.const dst 1)
   | .fvar fv args =>
@@ -2568,7 +2695,8 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
       let mut rawRegs : Array VReg := #[]
       for a in args do
         rawRegs := rawRegs.push (← argToVReg a)
-      if (← lowerBuiltinFap? dst fn rawRegs).isSome then
+      let arg0Uniq ← match args[0]? with | some a => argIsUnique a | none => pure false
+      if (← lowerBuiltinFap? dst fn rawRegs arg0Uniq).isSome then
         return
     match extEntry? with
     | some (.standard _ cfn) =>
@@ -2577,17 +2705,21 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
       -- Filter out `void` and `erased` parameters per `EmitC.lean` line 1127
       let mut filtered : Array VReg := #[]
       let mut filteredTys : Array ValTy := #[]
+      let mut firstFilteredArg? : Option (Arg .impure) := none
       match sig? with
       | some sig =>
         for (p, a) in sig.params.zip args do
           if !(p.type.isVoid || p.type.isErased) then
+            if firstFilteredArg?.isNone then firstFilteredArg? := some a
             filtered := filtered.push (← argToVReg a)
             filteredTys := filteredTys.push (valTyOfImpureType p.type)
       | none =>
         for a in args do
+          if firstFilteredArg?.isNone then firstFilteredArg? := some a
           filtered := filtered.push (← argToVReg a)
           filteredTys := filteredTys.push .int
-      if (← lowerLeanCInline? dst cfn filtered).isSome then
+      let arg0Uniq ← match firstFilteredArg? with | some a => argIsUnique a | none => pure false
+      if (← lowerLeanCInline? dst cfn filtered arg0Uniq).isSome then
         return
       let retW := widthOfImpureType decl.type
       let retTy := valTyOfImpureType decl.type
@@ -2602,7 +2734,8 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
       let mut rawRegs : Array VReg := #[]
       for a in args do
         rawRegs := rawRegs.push (← argToVReg a)
-      if (← lowerBuiltinFap? dst fn rawRegs).isSome then
+      let arg0Uniq ← match args[0]? with | some a => argIsUnique a | none => pure false
+      if (← lowerBuiltinFap? dst fn rawRegs arg0Uniq).isSome then
         return
       if (← lowerInlineCPattern? dst pat rawRegs).isSome then
         return
@@ -2705,8 +2838,11 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
     else
       let st ← get
       let scalarBytes := 8 * info.usize + info.ssize
-      let totalBytes := 8 + 8 * info.size + scalarBytes
       if LeanCompat.isStackLocalLet decl || (!LeanCompat.hasStackLocalSupport && st.fnSecret && info.size == 0) then
+        -- Match `EmitC.lean` (`LEAN_STACK_CTOR_WORDS`): round stack storage to 8-byte words
+        -- and zero trailing padding word when `info.ssize % 8 != 0`.
+        let totalWords := 1 + info.size + info.usize + (info.ssize + 7) / 8
+        let totalBytes := 8 * totalWords
         let isSec := st.fnSecret || LeanCompat.isSecretCtor env info.name
         let slotId ← allocStackSlot totalBytes 8 isSec
         modify fun s => {
@@ -2716,6 +2852,8 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
         pushInstr (.stackAddr dst slotId)
         -- Non-heap header: m_rc = 0 (+0), m_cs_sz = totalBytes (+4), m_other = size (+6), m_tag = cidx (+7)
         let zeroV ← emitConst 0
+        if info.ssize % 8 != 0 then
+          pushInstr (.store .w64 dst (Int32.ofInt (Int.ofNat (totalBytes - 8))) zeroV)
         pushInstr (.store .w32 dst 0 zeroV)
         let csz ← emitConst (UInt64.ofNat totalBytes)
         pushInstr (.store .w16 dst 4 csz)
@@ -2972,6 +3110,11 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
     for p in decl.params do
       let pv ← freshVReg
       bindFVar p.fvarId pv p.type
+      if LeanCompat.isUniqueParam p then
+        modify fun st =>
+          if st.trackUnique && !st.nonUniqueFVars.contains p.fvarId then
+            { st with uniqueFVars := st.uniqueFVars.push p.fvarId }
+          else st
       jpParams := jpParams.push pv
     modify fun st => { st with jpMap := st.jpMap.push (decl.fvarId, jpBid, jpParams) }
     -- Save current active block cursor while lowering the join point body
@@ -3183,6 +3326,32 @@ private partial def orderBlocksRPO (blocks : Array Block) : Array Block := Id.ru
   let (_, post) := dfs 0 #[] #[]
   return post.reverse
 
+/-- Collect `FVarId`s that appear in `.inc` or aliasing/sharing operations so uniqueness fast paths
+    only fire on variables guaranteed exclusive (`m_rc == 1`). -/
+private partial def collectNonUniqueFVars (c : Code .impure) (acc : FVarIdSet := {}) : FVarIdSet :=
+  match c with
+  | .inc fv _ _ _ k _ => collectNonUniqueFVars k (acc.insert fv)
+  | .let decl k =>
+    let acc := match decl.value with
+      | .fvar fv _ => acc.insert fv
+      | .isShared fv _ => acc.insert fv
+      | .ctor _ args _ | .pap _ args _ =>
+        args.foldl (fun s a => match a with | .fvar x => s.insert x | _ => s) acc
+      | .reuse fv _ _ args _ =>
+        args.foldl (fun s a => match a with | .fvar x => s.insert x | _ => s) (acc.insert fv)
+      | _ => acc
+    collectNonUniqueFVars k acc
+  | .jp decl k =>
+    collectNonUniqueFVars k (collectNonUniqueFVars decl.value acc)
+  | .cases cs =>
+    cs.alts.foldl (init := acc) fun s alt =>
+      match alt with
+      | .ctorAlt _ body _ | .default body | .alt _ _ body _ => collectNonUniqueFVars body s
+  | .sset _ _ _ _ _ k _ | .uset _ _ _ k _ | .oset _ _ _ k _ | .setTag _ _ k _
+  | .dec _ _ _ _ _ k _ | .del _ k _ =>
+    collectNonUniqueFVars k acc
+  | .jmp _ _ | .return _ | .unreach _ => acc
+
 /-- Lower a single `LCNF.Decl .impure` into a `LowIR.Func`. -/
 def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := none)
     (overrideExported? : Option Bool := none) (wipeHook? : Option String := none) :
@@ -3205,6 +3374,13 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
       let p := decl.params[i]
       if p.type.isErased || (pubFlags?.bind (·[i]?)).getD false then
         initPubFVars := initPubFVars.push p.fvarId
+  let trackUnique := !isBoxedName decl.name && !LeanCompat.isUniquenessFailed env decl.name
+  let nonUniqueFVars := if trackUnique then collectNonUniqueFVars code else {}
+  let mut initUniqueFVars : Array FVarId := #[]
+  if trackUnique then
+    for p in decl.params do
+      if LeanCompat.isUniqueParam p && !nonUniqueFVars.contains p.fvarId then
+        initUniqueFVars := initUniqueFVars.push p.fvarId
   let psNoVoid := decl.params.filter (!·.type.isVoid)
   let useBoxedArrayAbi := psNoVoid.size > 16 && isBoxedName decl.name
   let useTco := !useBoxedArrayAbi && !psNoVoid.isEmpty && hasSelfTailCall decl.name code
@@ -3216,6 +3392,9 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
     wipeHook? := wipeHook?
     secretWipeMap
     pubFVars := initPubFVars
+    trackUnique
+    nonUniqueFVars
+    uniqueFVars := initUniqueFVars
     nextBlock := if useTco then 2 else 1
   }
   let (res, st) ← ((do

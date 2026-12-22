@@ -45,7 +45,17 @@ extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testArrayOps(u
 extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testStringOps(uint64_t flag);
 extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testByteArray(uint64_t n);
 extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testGlobalsFn(uint64_t x);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testPackedPair(uint64_t x, uint64_t y);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testPackedPairFlag(uint64_t x, uint64_t y);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testTupleLoopBoxes(uint64_t n);
+extern uint64_t lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testPackedPairLoop(uint64_t n, uint64_t x, uint64_t y);
 extern void *lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_ioCompute(void *tagged_n);
+
+/* ByteArray.ugetUInt64LE / usetUInt64LE / UInt32LE unboxed ARM64 Mach-O module (#9) */
+extern void *initialize_ByteArrayLETest(uint8_t builtin);
+extern uint64_t ba_le_aligned_unaligned(uint64_t seed);
+extern uint64_t ba_le_cow_shared(uint64_t seed);
+extern uint64_t ba_le_unique_inplace(uint64_t seed);
 
 /* Float / Float32 / FloatArray module emitted natively by lean-silicon ARM64 backend */
 extern void *initialize_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures(uint8_t builtin);
@@ -154,6 +164,32 @@ int main(void) {
     lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testByteArray(32ULL), 3536ULL);
   check_eq("testGlobalsFn(100)",
     lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testGlobalsFn(100ULL), 185ULL);
+  check_eq("testPackedPair(10,7)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testPackedPair(10ULL, 7ULL),
+    (10ULL * 31ULL + 7ULL) + ((0xAULL ^ 7ULL) * 31ULL + (10ULL + 7ULL)) * 7ULL);
+  check_eq("testPackedPairFlag(10,7)",
+    lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testPackedPairFlag(10ULL, 7ULL),
+    (10ULL * 31ULL + 7ULL) + (11ULL + 9ULL * 31ULL));
+  {
+    uint64_t ml = 1ULL, mc = 2ULL, sh = 3ULL;
+    for (uint64_t i = 0; i < 10ULL; i++) {
+      uint64_t v = (ml + mc + i) ^ sh;
+      ml = mc; mc = v; sh += 5ULL;
+    }
+    check_eq("testTupleLoopBoxes(10)",
+      lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testTupleLoopBoxes(10ULL),
+      ml + mc + sh);
+  }
+  {
+    uint64_t acc = 0ULL, cur = 5ULL, y = 9ULL;
+    for (uint64_t i = 0; i < 8ULL; i++) {
+      acc += (cur + i) * 31ULL + (y ^ i);
+      cur += 1ULL;
+    }
+    check_eq("testPackedPairLoop(8,5,9)",
+      lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_testPackedPairLoop(8ULL, 5ULL, 9ULL),
+      acc);
+  }
   {
     void *tagged10 = (void *)(uintptr_t)((10ULL << 1) | 1ULL);
     void *io_res = lp_lean_x2dsilicon_LeanSilicon_Test_BoxedFixtures_ioCompute(tagged10);
@@ -162,6 +198,17 @@ int main(void) {
     check_eq("ioCompute(10).tag", io_tag, 0ULL);
     check_eq("ioCompute(10).val", io_val >> 1, 115ULL);
     rt_dec(io_res);
+  }
+
+  /* 2b. ByteArray.ugetUInt64LE / usetUInt64LE / UInt32LE on real Apple Silicon ARM64 */
+  printf("--- ByteArray LE Unboxed Load/Store on Real Apple Silicon + libleanshared.dylib ---\n");
+  {
+    void *init_ba = initialize_ByteArrayLETest(1);
+    check_eq("initialize_ByteArrayLETest.tag", ((const uint8_t *)init_ba)[7], 0ULL);
+    rt_dec(init_ba);
+    check_eq("ba_le_aligned_unaligned(0)", ba_le_aligned_unaligned(0ULL), 1ULL);
+    check_eq("ba_le_cow_shared(0)", ba_le_cow_shared(0ULL), 1ULL);
+    check_eq("ba_le_unique_inplace(0)", ba_le_unique_inplace(0ULL), 1ULL);
   }
 
   /* 3. Float / Float32 / FloatArray native Apple Silicon ARM64 + real libleanshared.dylib */
