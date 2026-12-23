@@ -80,6 +80,68 @@ local elab "compat_is_stack_local_let " d:term:max : term => do
   else
     Elab.Term.elabTerm (← `(false)) none
 
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Param.isUnique` (`@*`). -/
+local elab "compat_is_unique_param " p:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Param.isUnique then
+    Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.Param.isUnique $p)) none
+  else
+    Elab.Term.elabTerm (← `(let _ := $p; false)) none
+
+/-- Version-adaptive elaboration for `lean4-stack-v4` `LetDecl.isUnique` (`@*`). -/
+local elab "compat_is_unique_let " d:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.LetDecl.isUnique then
+    Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.LetDecl.isUnique $d)) none
+  else
+    Elab.Term.elabTerm (← `(let _ := $d; false)) none
+
+/-- Version-adaptive elaboration for `lean4-stack-v4` `Uniqueness.isFailedDecl`. -/
+local elab "compat_is_uniqueness_failed " env:term:max declName:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Uniqueness.isFailedDecl then
+    Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.Uniqueness.isFailedDecl $env $declName)) none
+  else
+    Elab.Term.elabTerm (← `(let _ := ($env, $declName); false)) none
+
+/-- Portable representation of `LCNF.LitValue` across Lean 4.35, `v4.38.0-lnpp.2`, and Lean 4.38+ (`LitValue.byteArray`). -/
+inductive LitValueCompat where
+  | nat (val : Nat)
+  | str (val : String)
+  | uint8 (val : UInt8)
+  | uint16 (val : UInt16)
+  | uint32 (val : UInt32)
+  | uint64 (val : UInt64)
+  | usize (val : UInt64)
+  | byteArray (val : ByteArray)
+
+/-- Version-adaptive conversion of `LitValue` (handling `LitValue.byteArray` on post-`nightly-2026-12-15` toolchains). -/
+local elab "compat_to_lit_value " lv:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.LitValue.byteArray then
+    Elab.Term.elabTerm
+      (← `(match ($lv : LitValue) with
+        | .nat v => LitValueCompat.nat v
+        | .str v => LitValueCompat.str v
+        | .uint8 v => LitValueCompat.uint8 v
+        | .uint16 v => LitValueCompat.uint16 v
+        | .uint32 v => LitValueCompat.uint32 v
+        | .uint64 v => LitValueCompat.uint64 v
+        | .usize v => LitValueCompat.usize v
+        | .byteArray v => LitValueCompat.byteArray v))
+      none
+  else
+    Elab.Term.elabTerm
+      (← `(match ($lv : LitValue) with
+        | .nat v => LitValueCompat.nat v
+        | .str v => LitValueCompat.str v
+        | .uint8 v => LitValueCompat.uint8 v
+        | .uint16 v => LitValueCompat.uint16 v
+        | .uint32 v => LitValueCompat.uint32 v
+        | .uint64 v => LitValueCompat.uint64 v
+        | .usize v => LitValueCompat.usize v))
+      none
+
 /-- Version-adaptive elaboration for `lean4-stack-v4` `Secret.getSecretSig?` / `getSecretHelperParamPub?`. -/
 local elab "compat_secret_param_pub " declName:term:max : term => do
   let curEnv ← getEnv
@@ -217,6 +279,22 @@ def isStackLocalParam (p : Param .impure) : Bool :=
 /-- Whether an `LCNF.LetDecl .impure` is marked `stackLocal`. -/
 def isStackLocalLet (d : LetDecl .impure) : Bool :=
   compat_is_stack_local_let d
+
+/-- Whether an `LCNF.Param .impure` is statically proven unique (`@*`). -/
+def isUniqueParam (p : Param .impure) : Bool :=
+  compat_is_unique_param p
+
+/-- Whether an `LCNF.LetDecl .impure` is statically proven unique (`@*`). -/
+def isUniqueLet (d : LetDecl .impure) : Bool :=
+  compat_is_unique_let d
+
+/-- Whether uniqueness checking failed for `declName` (disabling uniqueness-based fast paths). -/
+def isUniquenessFailed (env : Environment) (declName : Name) : Bool :=
+  compat_is_uniqueness_failed env declName
+
+/-- Convert an `LCNF.LitValue` to portable `LitValueCompat` across Lean 4.35..4.38+. -/
+def toLitValueCompat (lv : LitValue) : LitValueCompat :=
+  compat_to_lit_value lv
 
 /-- Upstream Lean 4.35 exports `lean_string_push`; Lean 4.36+ (`lean4-stack-v4` 4.38-pre) inlines
     `lean_string_push` in `lean.h` and exports `lean_string_push_cold`. -/

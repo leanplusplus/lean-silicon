@@ -521,6 +521,21 @@ partial def callAddrOnX86 (se : SimEnv) (entryAddr : UInt64) (args : Array UInt6
             cur := { cur with mem := fmWriteU64LE cur.mem (newArr + 24 + UInt64.ofNat (8 * i)) elem }
           cur := simDecObj cur a0
           pure (newArr, cur, 0)
+        | "lean_copy_sarray_nonlinear" | "lean_copy_sarray" | "lean_byte_array_copy" =>
+          let sz := (fmReadU64LE curSe.mem (a0 + 8)).toNat
+          let esz := ((curSe.mem.getD (a0 + 6) 1).toNat) &&& 0x7F
+          let cap := if rtName == "lean_byte_array_copy" then sz else max a1.toNat sz
+          let (newArr, se1) := simAlloc curSe (24 + esz * cap)
+          let mut m := se1.mem
+          m := fmWriteU32LE m newArr 1
+          m := m.insert (newArr + 6) (UInt8.ofNat esz)
+          m := m.insert (newArr + 7) 248
+          m := fmWriteU64LE m (newArr + 8) (UInt64.ofNat sz)
+          m := fmWriteU64LE m (newArr + 16) (UInt64.ofNat cap)
+          for i in [0 : sz * esz] do
+            m := m.insert (newArr + 24 + UInt64.ofNat i) (curSe.mem.getD (a0 + 24 + UInt64.ofNat i) 0)
+          let se2 := simDecObj { se1 with mem := m } a0
+          pure (newArr, se2, 0)
         | "lean_byte_array_push" =>
           let sz := (fmReadU64LE curSe.mem (a0 + 8)).toNat
           let cap := (fmReadU64LE curSe.mem (a0 + 16)).toNat

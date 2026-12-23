@@ -488,7 +488,7 @@ private def emitEpilogue (fn : LowIR.Func) (fl : ArmFrameLayout)
   if fl.outArgBytes < 512 && fl.outArgBytes % 8 == 0 then
     out := out.push (.instr (.ldp .W64 false .fp .lr (.Offset .sp (BitVec.ofNat 64 fl.outArgBytes))))
   else
-    out := out ++ loadMem .X64 .fp .fp 0 scratch3 ++ loadMem .X64 .lr .fp 8 scratch3
+    out := out ++ loadMem .X64 .lr .fp 8 scratch3 ++ loadMem .X64 .fp .fp 0 scratch3
   out := out ++ addSubImmOrReg false .sp .sp fl.totalFrame scratch3
   out := out.push (.instr (.ret .lr))
   return out

@@ -414,6 +414,35 @@ private def testBoxedModule (boxedEnv : Environment) : IO Unit := do
   for x in #[0, 100] do
     let (se', st) ← runCase s!"testGlobalsFn({x})" ``LeanSilicon.Test.BoxedFixtures.testGlobalsFn #[x] (testGlobalsFn x) se
     se := se'; totalSteps := totalSteps + st
+  -- 10. Stack-allocated `PackedPair` (0 heap allocs!) & `for`/`let mut` loop tuples (`lean-silicon#9`)
+  for fn in lowMod.funcs do
+    if fn.name == "LeanSilicon.Test.BoxedFixtures.testPackedPair" ||
+       fn.name == "LeanSilicon.Test.BoxedFixtures.testPackedPairFlag" then
+      if LeanSilicon.Frontend.LeanCompat.hasStackLocalSupport then
+        if fn.stackSlots.isEmpty then
+          throw <| IO.userError s!"EXPECTED stackSlots > 0 for {fn.name}, got 0"
+        let hasHeapAlloc := fn.blocks.any fun b => b.instrs.any fun i =>
+          match i with | .call _ "lean_alloc_object" _ _ _ => true | _ => false
+        if hasHeapAlloc then
+          throw <| IO.userError s!"EXPECTED 0 lean_alloc_object calls in {fn.name}"
+  for (x, y) in #[(10, 7), (0x12345678, 0x9abcdef0)] do
+    let allocs0 := se.totalAllocs
+    let (se', st) ← runCase s!"testPackedPair({x},{y})" ``LeanSilicon.Test.BoxedFixtures.testPackedPair #[x, y] (testPackedPair x y) se
+    if LeanSilicon.Frontend.LeanCompat.hasStackLocalSupport && se'.totalAllocs != allocs0 then
+      throw <| IO.userError s!"EXPECTED 0 heap allocs for testPackedPair({x},{y}), got {se'.totalAllocs - allocs0}"
+    se := se'; totalSteps := totalSteps + st
+    let allocsF0 := se.totalAllocs
+    let (seF, stF) ← runCase s!"testPackedPairFlag({x},{y})" ``LeanSilicon.Test.BoxedFixtures.testPackedPairFlag #[x, y] (testPackedPairFlag x y) se
+    if LeanSilicon.Frontend.LeanCompat.hasStackLocalSupport && seF.totalAllocs != allocsF0 then
+      throw <| IO.userError s!"EXPECTED 0 heap allocs for testPackedPairFlag({x},{y}), got {seF.totalAllocs - allocsF0}"
+    se := seF; totalSteps := totalSteps + stF
+  for n in #[0, 1, 10] do
+    let (se', st) ← runCase s!"testTupleLoopBoxes({n})" ``LeanSilicon.Test.BoxedFixtures.testTupleLoopBoxes #[n] (testTupleLoopBoxes n) se
+    se := se'; totalSteps := totalSteps + st
+  for (n, x, y) in #[(0, 5, 9), (8, 5, 9)] do
+    let (se', st) ← runCase s!"testPackedPairLoop({n},{x},{y})" ``LeanSilicon.Test.BoxedFixtures.testPackedPairLoop #[n, x, y] (testPackedPairLoop n x y) se
+    se := se'; totalSteps := totalSteps + st
+  IO.println "  [BOXED-SIM]  PackedPair (0 heap allocs!) + PackedPairFlag (0 heap allocs!) + tupleLoopBoxes + PackedPairLoop: PASS, liveAllocs=0"
   let ioSym := symOf ``LeanSilicon.Test.BoxedFixtures.ioCompute
   let tagged10 : UInt64 := ((10 : UInt64) <<< 1) ||| 1
   let (ioRes, seIo1, stIo) ← match callSymOnX86 se ioSym #[tagged10] 200000 with
@@ -617,11 +646,24 @@ private def testArm64Boxed (env : Environment) : IO Unit := do
     ("arm64 testStringOps(0)",          ``LeanSilicon.Test.BoxedFixtures.testStringOps,   #[0],           testStringOps 0),
     ("arm64 testStringOps(1)",          ``LeanSilicon.Test.BoxedFixtures.testStringOps,   #[1],           testStringOps 1),
     ("arm64 testByteArray(32)",         ``LeanSilicon.Test.BoxedFixtures.testByteArray,   #[32],          testByteArray 32),
-    ("arm64 testGlobalsFn(100)",        ``LeanSilicon.Test.BoxedFixtures.testGlobalsFn,   #[100],         testGlobalsFn 100)
+    ("arm64 testGlobalsFn(100)",        ``LeanSilicon.Test.BoxedFixtures.testGlobalsFn,   #[100],         testGlobalsFn 100),
+    ("arm64 testTupleLoopBoxes(10)",    ``LeanSilicon.Test.BoxedFixtures.testTupleLoopBoxes, #[10],       testTupleLoopBoxes 10),
+    ("arm64 testPackedPairLoop(8,5,9)", ``LeanSilicon.Test.BoxedFixtures.testPackedPairLoop, #[8, 5, 9],  testPackedPairLoop 8 5 9)
   ]
   for (lbl, dn, args, exp) in armCases do
     let (se', st) ← runArmCase lbl dn args exp seB
     seB := se'; totalSteps := totalSteps + st
+  for (x, y) in #[(10, 7), (0x12345678, 0x9abcdef0)] do
+    let a0 := seB.totalAllocs
+    let (se', st) ← runArmCase s!"arm64 testPackedPair({x},{y})" ``LeanSilicon.Test.BoxedFixtures.testPackedPair #[x, y] (testPackedPair x y) seB
+    if LeanSilicon.Frontend.LeanCompat.hasStackLocalSupport && se'.totalAllocs != a0 then
+      throw <| IO.userError s!"ARM64 EXPECTED 0 heap allocs for testPackedPair({x},{y}), got {se'.totalAllocs - a0}"
+    seB := se'; totalSteps := totalSteps + st
+    let af0 := seB.totalAllocs
+    let (seF, stF) ← runArmCase s!"arm64 testPackedPairFlag({x},{y})" ``LeanSilicon.Test.BoxedFixtures.testPackedPairFlag #[x, y] (testPackedPairFlag x y) seB
+    if LeanSilicon.Frontend.LeanCompat.hasStackLocalSupport && seF.totalAllocs != af0 then
+      throw <| IO.userError s!"ARM64 EXPECTED 0 heap allocs for testPackedPairFlag({x},{y}), got {seF.totalAllocs - af0}"
+    seB := seF; totalSteps := totalSteps + stF
 
   let (ioRes, _, seIo1, stIo) ← unwrapArm (callSymOnArm64 seB (symOf ``LeanSilicon.Test.BoxedFixtures.ioCompute) #[((10 : UInt64) <<< 1) ||| 1] 250000)
   assertEq "arm64 ioCompute(10).tag" (UInt64.ofNat (seIo1.mem.getD (ioRes + 7) 0).toNat) 0
@@ -1108,9 +1150,265 @@ private def testMiniCompilerAndRt : IO Unit := do
   IO.println s!"  [MINI-LOWER] Mini/Secret (x86={seEq} steps, arm64={aseEq} steps — constant-step + reg-zero + CT-gate PASS) + generic .outside intrinsics OK"
   IO.println s!"  [MINI-RT]    x86_64 ({rtX86Emitted.size} funcs, split={readU16LE rtX86Obj 60} secs / mono={readU16LE rtX86Mono 60} secs, Rattle OK) + arm64 ({rtArmEmitted.size} funcs, ELF64 split={readU16LE rtArmElf 60}/mono={readU16LE rtArmElfMono 60}, Mach-O={rtArmMachO.size} B)"
 
-private def testArm64Suite (env : Environment) : IO Unit := do
+private unsafe def testByteArrayLE (env : Environment) : IO Unit := do
+  IO.println "=== ByteArray.ugetUInt64LE / usetUInt64LE / UInt32LE Unboxed Lowering Suite (#9) ==="
+  let hasBuiltinLE := env.contains `ByteArray.ugetUInt64LE
+  let polyfillSrc :=
+    if hasBuiltinLE then ""
+    else
+      "@[noinline] def ByteArray.ugetUInt32LE (a : @& ByteArray) (i : USize) (_h : i.toNat + 4 ≤ a.size) : UInt32 :=\n" ++
+      "  (a.get! i.toNat).toUInt32 ||| ((a.get! (i.toNat + 1)).toUInt32 <<< 8) |||\n" ++
+      "  ((a.get! (i.toNat + 2)).toUInt32 <<< 16) ||| ((a.get! (i.toNat + 3)).toUInt32 <<< 24)\n" ++
+      "@[noinline] def ByteArray.usetUInt32LE (a : ByteArray) (i : USize) (v : UInt32) (_h : i.toNat + 4 ≤ a.size) : ByteArray :=\n" ++
+      "  a.set! i.toNat v.toUInt8 |>.set! (i.toNat + 1) (v >>> 8).toUInt8 |>.set! (i.toNat + 2) (v >>> 16).toUInt8 |>.set! (i.toNat + 3) (v >>> 24).toUInt8\n" ++
+      "@[noinline] def ByteArray.ugetUInt64LE (a : @& ByteArray) (i : USize) (_h : i.toNat + 8 ≤ a.size) : UInt64 :=\n" ++
+      "  (a.get! i.toNat).toUInt64 ||| ((a.get! (i.toNat + 1)).toUInt64 <<< 8) |||\n" ++
+      "  ((a.get! (i.toNat + 2)).toUInt64 <<< 16) ||| ((a.get! (i.toNat + 3)).toUInt64 <<< 24) |||\n" ++
+      "  ((a.get! (i.toNat + 4)).toUInt64 <<< 32) ||| ((a.get! (i.toNat + 5)).toUInt64 <<< 40) |||\n" ++
+      "  ((a.get! (i.toNat + 6)).toUInt64 <<< 48) ||| ((a.get! (i.toNat + 7)).toUInt64 <<< 56)\n" ++
+      "@[noinline] def ByteArray.usetUInt64LE (a : ByteArray) (i : USize) (v : UInt64) (_h : i.toNat + 8 ≤ a.size) : ByteArray :=\n" ++
+      "  a.set! i.toNat v.toUInt8 |>.set! (i.toNat + 1) (v >>> 8).toUInt8 |>.set! (i.toNat + 2) (v >>> 16).toUInt8 |>.set! (i.toNat + 3) (v >>> 24).toUInt8\n" ++
+      "    |>.set! (i.toNat + 4) (v >>> 32).toUInt8 |>.set! (i.toNat + 5) (v >>> 40).toUInt8 |>.set! (i.toNat + 6) (v >>> 48).toUInt8 |>.set! (i.toNat + 7) (v >>> 56).toUInt8\n\n"
+  let hasUniq := LeanSilicon.Frontend.LeanCompat.hasStackLocalSupport
+  let usetExt64 :=
+    if hasUniq then
+      "@[extern \"lean_byte_array_uset_uint64_le\", unique_prim]\nopaque extUsetU64 (a : @*? ByteArray) (i : USize) (v : UInt64) (_h : i.toNat + 8 ≤ a.size) : @*? ByteArray\n"
+    else
+      "@[extern \"lean_byte_array_uset_uint64_le\"]\nopaque extUsetU64 (a : ByteArray) (i : USize) (v : UInt64) (_h : i.toNat + 8 ≤ a.size) : ByteArray\n"
+  let usetExt32 :=
+    if hasUniq then
+      "@[extern \"lean_byte_array_uset_uint32_le\", unique_prim]\nopaque extUsetU32 (a : @*? ByteArray) (i : USize) (v : UInt32) (_h : i.toNat + 4 ≤ a.size) : @*? ByteArray\n"
+    else
+      "@[extern \"lean_byte_array_uset_uint32_le\"]\nopaque extUsetU32 (a : ByteArray) (i : USize) (v : UInt32) (_h : i.toNat + 4 ≤ a.size) : ByteArray\n"
+  let uniqFns :=
+    if hasUniq then
+      "@[noinline]\ndef writeU64Uniq (ba : @* ByteArray) (i : USize) (v : UInt64) (h : i.toNat + 8 ≤ ba.size) : @* ByteArray :=\n" ++
+      "  extUsetU64 ba i v h\n" ++
+      "@[noinline]\ndef writeU32Uniq (ba : @* ByteArray) (i : USize) (v : UInt32) (h : i.toNat + 4 ≤ ba.size) : @* ByteArray :=\n" ++
+      "  extUsetU32 ba i v h\n" ++
+      "@[noinline] def mkSeqBAUniqAux (i n : Nat) (s : UInt8) (ba : @* ByteArray) : @* ByteArray :=\n" ++
+      "  if i < n then mkSeqBAUniqAux (i + 1) n s (ba.push (UInt8.ofNat i + s)) else ba\n" ++
+      "@[export ba_le_unique_inplace, noinline]\ndef baLeUniqueInplace (seed : UInt64) : UInt64 :=\n" ++
+      "  let ba0 : @* ByteArray := mkSeqBAUniqAux 0 24 seed.toUInt8 (ByteArray.emptyWithCapacity 24)\n" ++
+      "  if h1 : (3 : USize).toNat + 8 ≤ ba0.size then\n" ++
+      "    let ba1 : @* ByteArray := writeU64Uniq ba0 3 (0x0102030405060708 + seed) h1\n" ++
+      "    if h2 : (13 : USize).toNat + 4 ≤ ba1.size then\n" ++
+      "      let ba2 : @* ByteArray := writeU32Uniq ba1 13 0xDEADBEEF h2\n" ++
+      "      if h3 : (3 : USize).toNat + 8 ≤ ba2.size then\n" ++
+      "        if h4 : (13 : USize).toNat + 4 ≤ ba2.size then\n" ++
+      "          let r64 := extUgetU64 ba2 3 h3\n" ++
+      "          let r32 := extUgetU32 ba2 13 h4\n" ++
+      "          let b2 := ba2.get! 2; let b3 := ba2.get! 3; let b10 := ba2.get! 10; let b11 := ba2.get! 11\n" ++
+      "          let b12 := ba2.get! 12; let b13 := ba2.get! 13; let b16 := ba2.get! 16; let b17 := ba2.get! 17\n" ++
+      "          if r64 == (0x0102030405060708 + seed) && r32 == 0xDEADBEEF &&\n" ++
+      "             b2 == 2 && b3 == (0x08 + seed.toUInt8) && b10 == 0x01 && b11 == 11 &&\n" ++
+      "             b12 == 12 && b13 == 0xEF && b16 == 0xDE && b17 == 17 then 1 else 99\n" ++
+      "        else 98\n" ++
+      "      else 97\n" ++
+      "    else 96\n" ++
+      "  else 95\n"
+    else
+      "@[export ba_le_unique_inplace, noinline]\ndef baLeUniqueInplace (_seed : UInt64) : UInt64 := 1\n"
+  let src :=
+    polyfillSrc ++
+    "namespace ByteArrayLETest\n\n" ++
+    "@[extern \"lean_byte_array_uget_uint64_le\"]\nopaque extUgetU64 (a : @& ByteArray) (i : USize) (_h : i.toNat + 8 ≤ a.size) : UInt64\n" ++
+    usetExt64 ++
+    "@[extern \"lean_byte_array_uget_uint32_le\"]\nopaque extUgetU32 (a : @& ByteArray) (i : USize) (_h : i.toNat + 4 ≤ a.size) : UInt32\n" ++
+    usetExt32 ++ "\n" ++
+    "@[noinline]\ndef readU64 (ba : @& ByteArray) (i : USize) (h : i.toNat + 8 ≤ ba.size) : UInt64 :=\n" ++
+    "  extUgetU64 ba i h\n" ++
+    "@[noinline]\ndef readU32 (ba : @& ByteArray) (i : USize) (h : i.toNat + 4 ≤ ba.size) : UInt32 :=\n" ++
+    "  extUgetU32 ba i h\n" ++
+    "@[noinline]\ndef readU64ByName (ba : @& ByteArray) (i : USize) (h : i.toNat + 8 ≤ ba.size) : UInt64 :=\n" ++
+    "  ba.ugetUInt64LE i h\n" ++
+    "@[noinline]\ndef readU32ByName (ba : @& ByteArray) (i : USize) (h : i.toNat + 4 ≤ ba.size) : UInt32 :=\n" ++
+    "  ba.ugetUInt32LE i h\n" ++
+    "@[noinline]\ndef writeU64 (ba : ByteArray) (i : USize) (v : UInt64) (h : i.toNat + 8 ≤ ba.size) : ByteArray :=\n" ++
+    "  extUsetU64 ba i v h\n" ++
+    "@[noinline]\ndef writeU32 (ba : ByteArray) (i : USize) (v : UInt32) (h : i.toNat + 4 ≤ ba.size) : ByteArray :=\n" ++
+    "  extUsetU32 ba i v h\n" ++
+    "@[noinline] def mkSeqBA (i n : Nat) (s : UInt8) (ba : ByteArray) : ByteArray :=\n" ++
+    "  if i < n then mkSeqBA (i + 1) n s (ba.push (UInt8.ofNat i + s)) else ba\n" ++
+    "@[export ba_le_aligned_unaligned, noinline]\ndef baLeAlignedUnaligned (seed : UInt64) : UInt64 :=\n" ++
+    "  let ba0 := mkSeqBA 0 24 seed.toUInt8 (ByteArray.emptyWithCapacity 24)\n" ++
+    "  if h0 : (0 : USize).toNat + 8 ≤ ba0.size ∧ (1 : USize).toNat + 8 ≤ ba0.size ∧ (3 : USize).toNat + 8 ≤ ba0.size ∧ (8 : USize).toNat + 8 ≤ ba0.size ∧ (5 : USize).toNat + 4 ≤ ba0.size then\n" ++
+    "    let a0 := readU64 ba0 0 h0.1\n" ++
+    "    let a8 := readU64ByName ba0 8 h0.2.2.2.1\n" ++
+    "    let u1 := readU64 ba0 1 h0.2.1\n" ++
+    "    let u3 := readU64ByName ba0 3 h0.2.2.1\n" ++
+    "    let u5 := readU32 ba0 5 h0.2.2.2.2\n" ++
+    "    let u5n := readU32ByName ba0 5 h0.2.2.2.2\n" ++
+    "    let ba1 := writeU64 ba0 3 (0x1122334455667788 + seed) h0.2.2.1\n" ++
+    "    if h1 : (3 : USize).toNat + 8 ≤ ba1.size ∧ (1 : USize).toNat + 4 ≤ ba1.size then\n" ++
+    "      let ba2 := ba1.usetUInt32LE 1 0xAABBCCDD h1.2\n" ++
+    "      if h2 : (3 : USize).toNat + 8 ≤ ba2.size ∧ (1 : USize).toNat + 4 ≤ ba2.size then\n" ++
+    "        let r32 := readU32 ba2 1 h2.2\n" ++
+    "        let r64 := readU64 ba2 3 h2.1\n" ++
+    "        let okReads := a0 == 0x0706050403020100 && a8 == 0x0F0E0D0C0B0A0908 &&\n" ++
+    "                       u1 == 0x0807060504030201 && u3 == 0x0A09080706050403 &&\n" ++
+    "                       u5 == 0x08070605 && u5n == 0x08070605\n" ++
+    "        let okWrites := r32 == 0xAABBCCDD && r64 == 0x112233445566AABB &&\n" ++
+    "                        ba2.get! 0 == 0x00 && ba2.get! 1 == 0xDD && ba2.get! 2 == 0xCC &&\n" ++
+    "                        ba2.get! 3 == 0xBB && ba2.get! 4 == 0xAA && ba2.get! 5 == 0x66 &&\n" ++
+    "                        ba2.get! 10 == 0x11 && ba2.get! 11 == 0x0B\n" ++
+    "        if okReads && okWrites then 1 + seed else 2\n" ++
+    "      else 3\n" ++
+    "    else 4\n" ++
+    "  else 5\n\n" ++
+    "@[export ba_le_cow_shared, noinline]\ndef baLeCowShared (seed : UInt64) : UInt64 :=\n" ++
+    "  let ba0 := mkSeqBA 0 24 seed.toUInt8 (ByteArray.emptyWithCapacity 24)\n" ++
+    "  if h : (3 : USize).toNat + 8 ≤ ba0.size ∧ (5 : USize).toNat + 4 ≤ ba0.size then\n" ++
+    "    let ba1 := writeU64 ba0 3 (0xCAFEBABEDEADBEEF + seed) h.1\n" ++
+    "    let ba2 := writeU32 ba0 5 0x44332211 h.2\n" ++
+    "    if h1 : (3 : USize).toNat + 8 ≤ ba1.size ∧ (5 : USize).toNat + 4 ≤ ba2.size then\n" ++
+    "      let vOrig64 := readU64 ba0 3 h.1\n" ++
+    "      let vOrig32 := readU32 ba0 5 h.2\n" ++
+    "      let vMut64  := readU64 ba1 3 h1.1\n" ++
+    "      let vMut32  := readU32 ba2 5 h1.2\n" ++
+    "      if vOrig64 == 0x0A09080706050403 && vOrig32 == 0x08070605 &&\n" ++
+    "         vMut64 == (0xCAFEBABEDEADBEEF + seed) && vMut32 == 0x44332211 &&\n" ++
+    "         ba1.get! 2 == 2 && ba1.get! 3 == (0xEF + seed.toUInt8) && ba1.get! 10 == 0xCA && ba1.get! 11 == 11 &&\n" ++
+    "         ba2.get! 4 == 4 && ba2.get! 5 == 0x11 && ba2.get! 8 == 0x44 && ba2.get! 9 == 9 &&\n" ++
+    "         ba0.get! 3 == 3 && ba0.get! 5 == 5 && ba0.get! 10 == 10 then 1 + seed else 2\n" ++
+    "    else 3\n" ++
+    "  else 4\n\n" ++
+    uniqFns ++
+    "end ByteArrayLETest\n"
+
+  enableInitializersExecution
+  let frontendOpts := Elab.async.set {} false
+  let env? ← Elab.runFrontend src frontendOpts "ByteArrayLETest.lean" `ByteArrayLETest
+  let some leEnv := env?
+    | throw <| IO.userError "Elab.runFrontend failed for ByteArrayLETest"
+  let lowMod ← runCore leEnv do
+    match ← compileCurrentModuleToLowIR `ByteArrayLETest #[] (emitInit := true) (emitMain := false) with
+    | .ok m => return m
+    | .error e => throwError "compileCurrentModuleToLowIR(ByteArrayLETest) failed: {e}"
+  let errs := checkModule lowMod
+  if !errs.isEmpty then
+    throw <| IO.userError s!"LowIR.Check(ByteArrayLETest) failed: {errs.map toString}"
+
+  -- 1. Verify ZERO @[extern] calls to lean_byte_array_uget/uset_uint{32,64}_le anywhere in LowIR,
+  --    AND verify single-block zero-branch unboxed lowering on readU64/readU32/writeU64Uniq/writeU32Uniq.
+  let forbiddenSyms : Array String := #[
+    "lean_byte_array_uget_uint64_le", "lean_byte_array_uset_uint64_le",
+    "lean_byte_array_uget_uint32_le", "lean_byte_array_uset_uint32_le"
+  ]
+  let isDirectKernel (nm : String) : Option (Bool × Bool) :=
+    if nm == "ByteArrayLETest.readU64._redArg" || nm == "ByteArrayLETest.readU64ByName._redArg" then
+      some (true, false)
+    else if nm == "ByteArrayLETest.readU32._redArg" || nm == "ByteArrayLETest.readU32ByName._redArg" then
+      some (false, false)
+    else if nm == "ByteArrayLETest.writeU64Uniq" || nm == "ByteArrayLETest.writeU64Uniq._redArg" then
+      some (true, true)
+    else if nm == "ByteArrayLETest.writeU32Uniq" || nm == "ByteArrayLETest.writeU32Uniq._redArg" then
+      some (false, true)
+    else none
+  let mut auditedDirectKernels : Nat := 0
+  for fn in lowMod.funcs do
+    let optFn := LowIR.Opt.optFunc fn
+    for b in optFn.blocks do
+      for ins in b.instrs do
+        if let .call _ sym _ _ _ := ins then
+          if forbiddenSyms.contains sym then
+            throw <| IO.userError s!"FORBIDDEN @[extern] call {sym} emitted in {fn.name}!"
+    if (isDirectKernel fn.name).isSome then
+      auditedDirectKernels := auditedDirectKernels + 1
+      if optFn.blocks.size != 1 then
+        throw <| IO.userError s!"EXPECTED 1 basic block (0 branches) in {fn.name}, got {optFn.blocks.size}"
+      let anyCall := optFn.blocks[0]!.instrs.any Instr.isCall
+      if anyCall then
+        throw <| IO.userError s!"EXPECTED 0 calls in {fn.name}, found call instruction"
+  let minKernels := if hasUniq then 6 else 4
+  if auditedDirectKernels < minKernels then
+    throw <| IO.userError s!"EXPECTED >= {minKernels} audited direct uget/uset kernels, found {auditedDirectKernels}"
+
+  -- 2. Compile to x86-64 (Rattle) and ARM64 (DeepMind) and audit machine instructions + relocations
+  let mut x86Funcs : Array EmittedFunc := #[]
+  let mut armFuncs : Array EmittedArmFunc := #[]
+  for fn in lowMod.funcs do
+    let xef ← match compileFunc fn with
+      | .ok e => pure e | .error e => throw <| IO.userError s!"x86 compile({fn.name}) failed: {e}"
+    let _ ← match checkEncodeRoundTrip xef with
+      | .ok n => pure n | .error e => throw <| IO.userError s!"x86 roundtrip({fn.name}) failed: {e}"
+    for r in xef.relocs do
+      if forbiddenSyms.contains r.symbol then
+        throw <| IO.userError s!"x86 FORBIDDEN reloc {r.symbol} in {fn.name}"
+    if let some (isU64, isStore) := isDirectKernel fn.name then
+      if !xef.relocs.isEmpty then
+        throw <| IO.userError s!"EXPECTED 0 x86 relocs in {fn.name}, got {xef.relocs.map (·.symbol)}"
+      let wantSz : _root_.X86.Size := if isU64 then .b64 else .b32
+      let hasDirectMem := xef.insns.any fun ins =>
+        match ins.instr with
+        | .move (.mov sz (.reg _ (.mem addr))) => !isStore && sz == wantSz && addr.disp == 24#64
+        | .move (.mov sz (.mem addr (.reg _))) => isStore && sz == wantSz && addr.disp == 24#64
+        | _ => false
+      if !hasDirectMem then
+        throw <| IO.userError s!"EXPECTED direct x86 mov ({repr wantSz}, disp=24, store={isStore}) in {fn.name}"
+    x86Funcs := x86Funcs.push xef
+
+    let aef ← unwrapArm (compileArmFunc fn)
+    for r in aef.relocs do
+      if forbiddenSyms.contains r.symbol then
+        throw <| IO.userError s!"arm64 FORBIDDEN reloc {r.symbol} in {fn.name}"
+    if let some (isU64, isStore) := isDirectKernel fn.name then
+      if !aef.relocs.isEmpty then
+        throw <| IO.userError s!"EXPECTED 0 arm64 relocs in {fn.name}, got {aef.relocs.map (·.symbol)}"
+      let hasDirectArm := aef.insns.any fun ai =>
+        match ai.instr with
+        | .ldr .W64 .X64 false _ (.Offset _ 24#64) => !isStore && isU64
+        | .ldr .W32 .W32 false _ (.Offset _ 24#64) => !isStore && !isU64
+        | .str .X64 _ (.Offset _ 24#64) => isStore && isU64
+        | .str .W32 _ (.Offset _ 24#64) => isStore && !isU64
+        | _ => false
+      if !hasDirectArm then
+        throw <| IO.userError s!"EXPECTED direct ARM64 ldr/str (u64={isU64}, store={isStore}, #24) in {fn.name}"
+    armFuncs := armFuncs.push aef
+
+  -- 3. Emit Mach-O64 for native Apple Silicon execution in run-macos-arm64-test.sh
+  let leMachO := emitArm64MachO lowMod.globals armFuncs (.macos 14 0)
+  IO.FS.writeBinFile "build/lean_silicon_bytearray_le_arm64.o" leMachO
+
+  -- 4. Formal simulation on BOTH x86-64 Rattle and ARM64 DeepMind
+  let se0 ← match linkForSim lowMod.globals x86Funcs with
+    | .ok s => pure s | .error e => throw <| IO.userError s!"x86 linkForSim(ByteArrayLETest) failed: {e}"
+  let initSym := LeanSilicon.Frontend.LeanCompat.moduleInitFnName leEnv `ByteArrayLETest
+  let (xInitR, se1, _) ← match callSymOnX86 se0 initSym #[1] with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 init ByteArrayLETest failed: {e}"
+  let mut se := LeanSilicon.Verify.BoxedSim.simDecObj se1 xInitR
+  let ae0 ← unwrapArm (linkArmForSim lowMod.globals armFuncs)
+  let (aInitR, _, ae1, _) ← unwrapArm (callSymOnArm64 ae0 initSym #[1])
+  let mut ae := LeanSilicon.Verify.Arm64Sim.simDecObj ae1 aInitR
+
+  for sym in #["ba_le_aligned_unaligned", "ba_le_cow_shared", "ba_le_unique_inplace"] do
+    let xA0 := se.totalAllocs
+    let (xg, se', _) ← match callSymOnX86 se sym #[0] 250000 with
+      | .ok r => pure r | .error e => throw <| IO.userError s!"x86 {sym} failed: {e}"
+    assertEq s!"x86 {sym}" xg 1
+    if se'.liveAllocs != 0 then
+      throw <| IO.userError s!"x86 MEMORY LEAK in {sym}: liveAllocs={se'.liveAllocs}"
+    let xDelta := se'.totalAllocs - xA0
+    se := se'
+    let aA0 := ae.totalAllocs
+    let (ag, _, ae', _) ← unwrapArm (callSymOnArm64 ae sym #[0] 250000)
+    assertEq s!"arm64 {sym}" ag 1
+    if ae'.liveAllocs != 0 then
+      throw <| IO.userError s!"arm64 MEMORY LEAK in {sym}: liveAllocs={ae'.liveAllocs}"
+    let aDelta := ae'.totalAllocs - aA0
+    ae := ae'
+    if sym == "ba_le_unique_inplace" && hasUniq then
+      if xDelta != 1 || aDelta != 1 then
+        throw <| IO.userError s!"EXPECTED exactly 1 ByteArray alloc (0 COW copies!) in {sym}, got x86={xDelta}, arm64={aDelta}"
+    else if sym == "ba_le_cow_shared" then
+      if xDelta != 3 || aDelta != 3 then
+        throw <| IO.userError s!"EXPECTED 3 ByteArray allocs (1 orig + 2 COW copies) in {sym}, got x86={xDelta}, arm64={aDelta}"
+  IO.println s!"  [BYTEARRAY-LE] aligned+unaligned uget/uset UInt64LE & UInt32LE + shared COW (3 allocs) + @* in-place (1 alloc, 0 copies) PASS ({auditedDirectKernels} direct kernels audited on x86-64 Rattle + ARM64 DeepMind, 0 @[extern] calls, 0 bounds branches, liveAllocs=0, Mach-O={leMachO.size} B)"
+
+private unsafe def testArm64Suite (env : Environment) : IO Unit := do
   testArm64Secret env
   testArm64Boxed env
+  testByteArrayLE env
   testFloatSuite env
   testHardwareOps
   testMiniCompilerAndRt
