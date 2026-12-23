@@ -397,6 +397,8 @@ structure Module where
   name : String
   globals : Array GlobalDef := #[]
   funcs : Array Func := #[]
+  /-- Linker symbols of imported `@[secret]` declarations referenced by functions in this module. -/
+  importedSecretCallees : Array String := #[]
   deriving Inhabited
 
 end LeanSilicon.LowIR

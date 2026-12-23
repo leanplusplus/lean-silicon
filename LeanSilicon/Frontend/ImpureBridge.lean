@@ -4237,6 +4237,44 @@ private def applyHfaOverrides (funcs : Array LowIR.Func)
       let newRetTy := if rCount > 0 then .hfaF64 rCount else fn.retTy
       { fn with paramTys := newParamTys, retTy := newRetTy }
 
+private partial def collectSecretCalleeSymsInCode (env : Environment) (c : Code .impure)
+    (acc : Array String) : Array String :=
+  let addSym (a : Array String) (s : String) : Array String :=
+    if a.contains s then a else a.push s
+  match c with
+  | .let decl k =>
+    let acc := match decl.value with
+      | .fap fn _ _ =>
+        if LeanCompat.isSecretDecl env fn then
+          let acc := addSym acc (LeanCompat.symbolNameOf env fn)
+          match LeanCompat.getExternCEntry? env fn with
+          | some (.standard _ cfn) => addSym acc cfn
+          | _ => acc
+        else
+          acc
+      | _ => acc
+    collectSecretCalleeSymsInCode env k acc
+  | .jp decl k =>
+    let acc := collectSecretCalleeSymsInCode env decl.value acc
+    collectSecretCalleeSymsInCode env k acc
+  | .cases cs =>
+    cs.alts.foldl (init := acc) fun s alt =>
+      match alt with
+      | .ctorAlt _ body _ | .default body | .alt _ _ body _ =>
+        collectSecretCalleeSymsInCode env body s
+  | .sset _ _ _ _ _ k _ | .uset _ _ _ k _ | .oset _ _ _ k _ | .setTag _ _ k _
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _ =>
+    collectSecretCalleeSymsInCode env k acc
+  | .jmp _ _ | .return _ | .unreach _ => acc
+
+private def collectImportedSecretCallees (env : Environment) (localDecls : Array (Decl .impure)) :
+    Array String := Id.run do
+  let mut acc : Array String := #[]
+  for decl in localDecls do
+    if let .code c := decl.value then
+      acc := collectSecretCalleeSymsInCode env c acc
+  return acc
+
 private def lowerDeclsToLowIRModule (modName : Name) (localDecls : Array (Decl .impure))
     (emitInit : Bool := true) (wipeHook? : Option String := none) (emitMain : Bool := true)
     (isCurrentModule : Bool := false) (skipBoxed : Bool := false) :
@@ -4405,7 +4443,8 @@ private def lowerDeclsToLowIRModule (modName : Name) (localDecls : Array (Decl .
       let returnsU32 := LeanCompat.mainReturnsUInt32 env
       let mainInitSym := if isMod then runtimeInitSym else allInitSym
       funcs := funcs ++ buildMainFuncs mainInitSym takesArgs returnsU32
-  return .ok { name := modName.toString, globals, funcs }
+  let importedSecretCallees := collectImportedSecretCallees env localDecls
+  return .ok { name := modName.toString, globals, funcs, importedSecretCallees }
 
 /-- Compile an imported module's declarations (and ALL transitive local helpers, `_boxed` wrappers,
     `_closed_*` terms, `SimpleGroundExpr`s, and module initializer) into a `LowIR.Module`, also

@@ -199,7 +199,8 @@ def checkModule (m : Module) : Array CheckError :=
   m.funcs.foldl (fun acc f => acc ++ checkFunc f) #[]
 
 /-- Stricter module check verifying that direct calls inside `fn.secret = true` functions
-    only target other `secret = true` functions in `m` or symbols explicitly listed in `allowedCalls`. -/
+    only target other `secret = true` functions in `m`, imported `@[secret]` callees recorded
+    in `m.importedSecretCallees`, or symbols explicitly listed in `allowedCalls`. -/
 def checkModuleWithCallees (m : Module) (allowedCalls : Array String := #[]) : Array CheckError := Id.run do
   let mut errs := checkModule m
   let secretSyms : Array String := m.funcs.filter (·.secret) |>.map (·.symbol)
@@ -208,7 +209,7 @@ def checkModuleWithCallees (m : Module) (allowedCalls : Array String := #[]) : A
       for b in f.blocks do
         for ins in b.instrs do
           if let .call _ sym _ _ _ := ins then
-            if !secretSyms.contains sym && !allowedCalls.contains sym then
+            if !secretSyms.contains sym && !m.importedSecretCallees.contains sym && !allowedCalls.contains sym then
               errs := errs.push {
                 func := f.name
                 msg := s!"block {b.id}: call to non-secret/unannotated symbol '{sym}' forbidden in @[secret] function"
