@@ -21,6 +21,7 @@ cc -O2 -Wall -Wextra -Werror \
   "$ROOT/build/lean_silicon_boxed_arm64.o" \
   "$ROOT/build/lean_silicon_float_arm64.o" \
   "$ROOT/build/lean_silicon_bytearray_le_arm64.o" \
+  "$ROOT/build/lean_silicon_stack_audit_arm64.o" \
   -L"$LEAN_LIB" -lleanshared -Wl,-rpath,"$LEAN_LIB" \
   -o "$OUT/silicon-macos-test"
 

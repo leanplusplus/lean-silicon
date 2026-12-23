@@ -3080,10 +3080,20 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
     if !persistent then
       if let some (_, info, totalBytes, isSec) ← lookupStackCtor? fv then
         let base ← lookupFVar fv
-        for i in [0 : info.size] do
-          let child ← emitLoad .w64 base (Int32.ofInt (Int.ofNat (8 + 8 * i)))
-          emitDec child true
-        if isSec then
+        let wipeInfo? := (← get).secretWipeMap[fv]?
+        let secretKids : Array (Nat × Name × Option CtorInfo) :=
+          match wipeInfo? with
+          | some (.single cw) => cw.secretChildren
+          | some (.multi _ _ refCtors) =>
+            (refCtors.find? (·.info.name == info.name)).map (·.secretChildren) |>.getD #[]
+          | none => #[]
+        if !secretKids.isEmpty then
+          emitReleaseSecretCtorObjs base info secretKids
+        else
+          for i in [0 : info.size] do
+            let child ← emitLoad .w64 base (Int32.ofInt (Int.ofNat (8 + 8 * i)))
+            emitDec child true
+        if isSec || wipeInfo?.isSome then
           emitSecretStackWipe fv base totalBytes
       else if let some wipeInfo := (← get).secretWipeMap[fv]? then
         let v ← lookupFVar fv
@@ -3215,45 +3225,48 @@ where
       | _ => false
     if isPub then
       modify fun (s : LowerState) => { s with pubFVars := s.pubFVars.push decl.fvarId }
+  emitReleaseSecretCtorObjs (v : VReg) (info : CtorInfo)
+      (secretChildren : Array (Nat × Name × Option CtorInfo)) : LowerM Unit := do
+    let mut handledSlots : Array Nat := #[]
+    for (slotIdx, _, leafChildInfo?) in secretChildren do
+      handledSlots := handledSlots.push slotIdx
+      let off : Int32 := Int32.ofInt (Int.ofNat (8 + 8 * slotIdx))
+      let child ← emitLoad .w64 v off
+      match leafChildInfo? with
+      | some childInfo =>
+        let rc32 ← emitLoad .w32 child 0
+        let one ← emitConst 1
+        let isExcl ← emitBin .eq rc32 one
+        let thenBid ← freshBlockId
+        let elseBid ← freshBlockId
+        let joinBid ← freshBlockId
+        finishBlock (.br isExcl thenBid #[] elseBid #[] true)
+        startBlock thenBid
+        for ci in [0 : childInfo.size] do
+          let cObj ← emitLoad .w64 child (Int32.ofInt (Int.ofNat (8 + 8 * ci)))
+          emitDec cObj true
+        let childPayload := 8 * (childInfo.size + childInfo.usize) + childInfo.ssize
+        if childPayload > 0 then
+          pushInstr (.memZero child childPayload 8)
+        pushInstr (.call none "lean_free_object" #[child])
+        finishBlock (.jmp joinBid #[])
+        startBlock elseBid
+        emitDec child false
+        finishBlock (.jmp joinBid #[])
+        startBlock joinBid
+      | none =>
+        emitDec child true
+      let boxZero ← emitConst 1
+      pushInstr (.store .w64 v off boxZero)
+    for i in [0 : info.size] do
+      if !handledSlots.contains i then
+        let child ← emitLoad .w64 v (Int32.ofInt (Int.ofNat (8 + 8 * i)))
+        emitDec child true
   emitHeapSecretCtorWipe (v : VReg) (cw : LeanCompat.SecretCtorWipeCompat)
       (alreadyReleasedObjs : Bool) : LowerM Unit := do
     let info := cw.info
     if !alreadyReleasedObjs && info.size > 0 then
-      let mut handledSlots : Array Nat := #[]
-      for (slotIdx, _, leafChildInfo?) in cw.secretChildren do
-        handledSlots := handledSlots.push slotIdx
-        let off : Int32 := Int32.ofInt (Int.ofNat (8 + 8 * slotIdx))
-        let child ← emitLoad .w64 v off
-        match leafChildInfo? with
-        | some childInfo =>
-          let rc32 ← emitLoad .w32 child 0
-          let one ← emitConst 1
-          let isExcl ← emitBin .eq rc32 one
-          let thenBid ← freshBlockId
-          let elseBid ← freshBlockId
-          let joinBid ← freshBlockId
-          finishBlock (.br isExcl thenBid #[] elseBid #[] true)
-          startBlock thenBid
-          for ci in [0 : childInfo.size] do
-            let cObj ← emitLoad .w64 child (Int32.ofInt (Int.ofNat (8 + 8 * ci)))
-            emitDec cObj true
-          let childPayload := 8 * (childInfo.size + childInfo.usize) + childInfo.ssize
-          if childPayload > 0 then
-            pushInstr (.memZero child childPayload 8)
-          pushInstr (.call none "lean_free_object" #[child])
-          finishBlock (.jmp joinBid #[])
-          startBlock elseBid
-          emitDec child false
-          finishBlock (.jmp joinBid #[])
-          startBlock joinBid
-        | none =>
-          emitDec child true
-        let boxZero ← emitConst 1
-        pushInstr (.store .w64 v off boxZero)
-      for i in [0 : info.size] do
-        if !handledSlots.contains i then
-          let child ← emitLoad .w64 v (Int32.ofInt (Int.ofNat (8 + 8 * i)))
-          emitDec child true
+      emitReleaseSecretCtorObjs v info cw.secretChildren
     let payloadBytes := 8 * (info.size + info.usize) + info.ssize
     if payloadBytes > 0 then
       -- Explicit zero-stores directly at `[v + 8 .. v + 8 + payloadBytes)` before `lean_free_object`,
