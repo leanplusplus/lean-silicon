@@ -622,6 +622,10 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
         out := out.push (.instr (.shift (.shift .sar .b64 (.inPlace (.reg (.low scratch0))) .cl .set)))
       | _ =>
         if let some cond := cmpCond op then
+          -- Clear full 64-bit `scratch2` (`rdx`, which is SysV `arg2`) before `cmp`+`setcc %dl`
+          -- so partial-register `%dl` write never retains secret taint from `arg2` or triggers
+          -- partial-register stalls in `@[secret]` functions with public loop conditions.
+          out := out.push (.instr (xorRR64 scratch2 scratch2))
           out := out.push (.instr (.arithmetic (.cmp .b64 (.reg (.low scratch0) (.reg (.low scratch1))))))
           out := out.push (.instr (.bitOps (.setcc cond (.reg (.low scratch2)))))
           out := out.push (.instr (.move (.extend .unsigned .b64 scratch0 .b8 (.reg (.low scratch2)))))

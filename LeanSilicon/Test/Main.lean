@@ -934,6 +934,28 @@ private def testHardwareOps : IO Unit := do
   }
   if (LowIR.checkModuleWithCallees badCalleeMod).isEmpty then
     throw <| IO.userError "LowIR.checkModuleWithCallees failed to reject call to non-secret callee"
+  -- Cross-module imported @[secret] callee allowlist: allowed when recorded in `importedSecretCallees`,
+  -- rejected (fail-closed) when unannotated/non-secret.
+  let goodImportedCalleeMod : LowIR.Module := {
+    name := "goodImportedCalleeMod",
+    funcs := #[
+      { name := "secCaller", symbol := "secCaller", exported := true, secret := true, params := #[0],
+        blocks := #[{ id := 0, instrs := #[.call (some 1) "l_ModA_secFn" #[0]], term := .ret (some 1) }] }
+    ],
+    importedSecretCallees := #["l_ModA_secFn"]
+  }
+  if !(LowIR.checkModuleWithCallees goodImportedCalleeMod).isEmpty then
+    throw <| IO.userError "LowIR.checkModuleWithCallees failed to accept recorded importedSecretCallees symbol"
+  let badImportedCalleeMod : LowIR.Module := {
+    name := "badImportedCalleeMod",
+    funcs := #[
+      { name := "secCaller", symbol := "secCaller", exported := true, secret := true, params := #[0],
+        blocks := #[{ id := 0, instrs := #[.call (some 1) "l_ModA_pubFn" #[0]], term := .ret (some 1) }] }
+    ],
+    importedSecretCallees := #["l_ModA_secFn"]
+  }
+  if (LowIR.checkModuleWithCallees badImportedCalleeMod).isEmpty then
+    throw <| IO.userError "LowIR.checkModuleWithCallees failed to reject unannotated imported callee"
   -- secretParams / secretPtrParams taint checks
   let badSecParamLoad : LowIR.Func := {
     name := "secretBad_paramLoad", symbol := "secretBad_paramLoad", exported := true, secret := true,

@@ -145,7 +145,7 @@ def publicNotSecret (a b : UInt64) : UInt64 :=
 end SecretE2E
 EOF
 
-echo "=== [SECRET-E2E 1/5] Compile SecretE2E -> x86-64 ELF64 + .secret.json ==="
+echo "=== [SECRET-E2E 1/6] Compile SecretE2E -> x86-64 ELF64 + .secret.json ==="
 lake env "$LS" --arch x86_64 --format elf64 --no-main \
   --secret-manifest "$TMP/SecretE2E.x86.secret.json" \
   --mod-name SecretE2E compile-file "$TMP/SecretE2E.lean" "$TMP/SecretE2E.x86.o"
@@ -200,10 +200,10 @@ if ! objdump -d "$TMP/SecretE2E.x86.elf" | grep -A 25 "<silo_fe_scrub_wipe>:" | 
 fi
 echo "  [OK] x86-64 silo_fe_scrub_wipe emits call to lean_scrub_stack"
 
-echo "=== [SECRET-E2E 2/5] lean-bincheck --strict audit on x86-64 ELF64 (using native .secret.json) ==="
+echo "=== [SECRET-E2E 2/6] lean-bincheck --strict audit on x86-64 ELF64 (using native .secret.json) ==="
 "$BINCHECK" audit --isa x86_64 --manifest "$TMP/SecretE2E.x86.secret.json" --binary "$TMP/SecretE2E.x86.elf" --strict
 
-echo "=== [SECRET-E2E 3/5] Compile SecretE2E -> ARM64 Mach-O + .secret.json, link, execute & audit ==="
+echo "=== [SECRET-E2E 3/6] Compile SecretE2E -> ARM64 Mach-O + .secret.json, link, execute & audit ==="
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
@@ -308,13 +308,13 @@ EOF
   fi
   echo "  [OK] ARM64 Mach-O _silo_fe_scrub_wipe emits call to _lean_scrub_stack"
 
-  echo "=== [SECRET-E2E 4/5] lean-bincheck --strict audit on linked ARM64 Mach-O (using native .secret.json) ==="
+  echo "=== [SECRET-E2E 4/6] lean-bincheck --strict audit on linked ARM64 Mach-O (using native .secret.json) ==="
   "$BINCHECK" audit --isa arm64 --manifest "$TMP/SecretE2E.arm64.secret.json" --binary "$TMP/secret_e2e_arm64" --strict
 else
   echo "  [SKIP] host is $OS/$ARCH (not Darwin/arm64); skipping native Mach-O link & exec"
 fi
 
-echo "=== [SECRET-E2E 5/5] Negative controls: leaky @[secret] MUST BE REJECTED ==="
+echo "=== [SECRET-E2E 5/6] Negative controls: leaky @[secret] MUST BE REJECTED ==="
 
 # 5a. Compiler-level rejection: lean-silicon compile-file must reject a leaky @[secret] branch
 cat > "$TMP/LeakySecret.lean" <<'EOF'
@@ -402,5 +402,171 @@ EOF
   fi
   echo "  [OK] negative control 5c: lean-bincheck --strict rejected ARM64 Mach-O leaky branch (secret-branch)"
 fi
+
+echo "=== [SECRET-E2E 6/6] Cross-module @[secret] callees (positive + negative fail-closed) ==="
+XMOD="$TMP/xmod"
+mkdir -p "$XMOD"
+BASE_LEAN_PATH="$(lake env printenv LEAN_PATH)"
+
+cat > "$XMOD/SecretCalleeMod.lean" <<'EOF'
+import Init.Data.CT
+
+namespace SecretCalleeMod
+
+@[noinline, secret]
+def importedSecretMix (a b : UInt64) : UInt64 :=
+  CT.barrier64 ((a ^^^ b) + 0x9E3779B97F4A7C15)
+
+@[noinline]
+def importedPublicAdd (a b : UInt64) : UInt64 :=
+  a + b
+
+end SecretCalleeMod
+EOF
+
+cat > "$XMOD/SecretCallerMod.lean" <<'EOF'
+import SecretCalleeMod
+
+namespace SecretCallerMod
+
+@[export silo_cross_mod_secret_call, noinline, secret]
+def crossModSecretCall (x y : UInt64) : UInt64 :=
+  let t := SecretCalleeMod.importedSecretMix x y
+  SecretCalleeMod.importedSecretMix t y
+
+@[export silo_cross_mod_pub_loop, noinline, secret]
+def crossModPubLoop (word : @pub UInt64) (i : @pub UInt64) (acc : UInt64) : UInt64 :=
+  if h : 0 < i then
+    let acc := SecretCalleeMod.importedSecretMix acc (if 0 < ((word >>> (i - 1)) &&& 1) then 1 else 0)
+    crossModPubLoop word (i - 1) acc
+  else acc
+termination_by i.toNat
+decreasing_by
+  have pos : 0 < i.toNat := UInt64.lt_iff_toNat_lt.mp h
+  have one : (1 : UInt64) ≤ i := UInt64.le_iff_toNat_le.mpr pos
+  rw [UInt64.toNat_sub_of_le _ _ one]
+  exact Nat.sub_lt pos Nat.one_pos
+
+end SecretCallerMod
+EOF
+
+cat > "$XMOD/SecretBadCallerMod.lean" <<'EOF'
+import SecretCalleeMod
+
+namespace SecretBadCallerMod
+
+@[noinline, secret]
+def badCrossModCall (a b : @pub UInt64) (s : UInt64) : UInt64 :=
+  SecretCalleeMod.importedPublicAdd a b ^^^ s
+
+end SecretBadCallerMod
+EOF
+
+# Build .oleans for cross-module imports
+LEAN_PATH="$XMOD:$BASE_LEAN_PATH" lake env lean -R "$XMOD" -o "$XMOD/SecretCalleeMod.olean" "$XMOD/SecretCalleeMod.lean"
+LEAN_PATH="$XMOD:$BASE_LEAN_PATH" lake env lean -R "$XMOD" -o "$XMOD/SecretCallerMod.olean" "$XMOD/SecretCallerMod.lean"
+LEAN_PATH="$XMOD:$BASE_LEAN_PATH" lake env lean -R "$XMOD" -o "$XMOD/SecretBadCallerMod.olean" "$XMOD/SecretBadCallerMod.lean"
+
+# 6a. Positive cross-module: compile-file + compile-module -> x86-64 ELF64 + lean-bincheck --strict
+LEAN_PATH="$XMOD:$BASE_LEAN_PATH" "$LS" --arch x86_64 --format elf64 --no-main --quiet \
+  --secret-manifest "$XMOD/SecretCalleeMod.x86.secret.json" \
+  compile-module SecretCalleeMod "$XMOD/SecretCalleeMod.x86.o"
+LEAN_PATH="$XMOD:$BASE_LEAN_PATH" "$LS" --arch x86_64 --format elf64 --no-main --quiet \
+  --mod-name SecretCallerMod --secret-manifest "$XMOD/SecretCallerMod.file.x86.secret.json" \
+  compile-file "$XMOD/SecretCallerMod.lean" "$XMOD/SecretCallerMod.file.x86.o"
+LEAN_PATH="$XMOD:$BASE_LEAN_PATH" "$LS" --arch x86_64 --format elf64 --no-main --quiet \
+  --secret-manifest "$XMOD/SecretCallerMod.mod.x86.secret.json" \
+  compile-module SecretCallerMod "$XMOD/SecretCallerMod.mod.x86.o"
+
+"$LD_LLD" -m elf_x86_64 -e 0 --unresolved-symbols=ignore-all \
+  -o "$XMOD/SecretCallerMod.x86.elf" "$XMOD/SecretCalleeMod.x86.o" "$XMOD/SecretCallerMod.mod.x86.o"
+"$BINCHECK" audit --isa x86_64 --manifest "$XMOD/SecretCallerMod.mod.x86.secret.json" --binary "$XMOD/SecretCallerMod.x86.elf" --strict
+"$LD_LLD" -m elf_x86_64 -e 0 --unresolved-symbols=ignore-all \
+  -o "$XMOD/SecretCallerMod.file.x86.elf" "$XMOD/SecretCalleeMod.x86.o" "$XMOD/SecretCallerMod.file.x86.o"
+"$BINCHECK" audit --isa x86_64 --manifest "$XMOD/SecretCallerMod.file.x86.secret.json" --binary "$XMOD/SecretCallerMod.file.x86.elf" --strict
+echo "  [OK] positive cross-module 6a: x86-64 ELF64 (compile-file & compile-module) passed lean-bincheck --strict"
+
+# 6b. Positive cross-module on ARM64 Mach-O: compile, link, execute & lean-bincheck --strict
+if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
+  LEAN_PATH="$XMOD:$BASE_LEAN_PATH" "$LS" --arch arm64 --format macho64 --platform macos --minos 15.0 --no-main --quiet \
+    --secret-manifest "$XMOD/SecretCalleeMod.arm64.secret.json" \
+    compile-module SecretCalleeMod "$XMOD/SecretCalleeMod.arm64.o"
+  LEAN_PATH="$XMOD:$BASE_LEAN_PATH" "$LS" --arch arm64 --format macho64 --platform macos --minos 15.0 --no-main --quiet \
+    --secret-manifest "$XMOD/SecretCallerMod.arm64.secret.json" \
+    compile-module SecretCallerMod "$XMOD/SecretCallerMod.arm64.o"
+
+  cat > "$XMOD/driver_xmod.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern uint64_t silo_cross_mod_secret_call(uint64_t x, uint64_t y);
+extern uint64_t silo_cross_mod_pub_loop(uint64_t word, uint64_t n, uint64_t acc);
+
+static uint64_t ref_mix(uint64_t a, uint64_t b) {
+  return (a ^ b) + 0x9E3779B97F4A7C15ULL;
+}
+
+int main(void) {
+  uint64_t x = 0x1122334455667788ULL, y = 0xAABBCCDDEEFF0011ULL;
+  uint64_t want = ref_mix(ref_mix(x, y), y);
+  uint64_t got = silo_cross_mod_secret_call(x, y);
+  if (got != want) {
+    fprintf(stderr, "FAIL crossModSecretCall: got 0x%llx want 0x%llx\n",
+            (unsigned long long)got, (unsigned long long)want);
+    return 1;
+  }
+  uint64_t acc = 0xCAFEBABE12345678ULL;
+  uint64_t word = 0xBULL;
+  for (int i = 4; i > 0; --i) {
+    acc = ref_mix(acc, ((word >> (i - 1)) & 1ULL) ? 1ULL : 0ULL);
+  }
+  uint64_t gotLoop = silo_cross_mod_pub_loop(word, 4, 0xCAFEBABE12345678ULL);
+  if (gotLoop != acc) {
+    fprintf(stderr, "FAIL crossModPubLoop: got 0x%llx want 0x%llx\n",
+            (unsigned long long)gotLoop, (unsigned long long)acc);
+    return 1;
+  }
+  printf("secret_xmod_arm64: ALL CROSS-MODULE NATIVE CHECKS PASSED\n");
+  return 0;
+}
+EOF
+
+  LEAN_LIB="$SYSROOT/lib/lean"
+  cc -O2 -Wall -Wextra -Werror \
+    "$XMOD/driver_xmod.c" "$XMOD/SecretCalleeMod.arm64.o" "$XMOD/SecretCallerMod.arm64.o" \
+    -L"$LEAN_LIB" -lleanshared -Wl,-rpath,"$LEAN_LIB" \
+    -o "$XMOD/secret_xmod_arm64"
+  "$XMOD/secret_xmod_arm64"
+  "$BINCHECK" audit --isa arm64 --manifest "$XMOD/SecretCallerMod.arm64.secret.json" --binary "$XMOD/secret_xmod_arm64" --strict
+  echo "  [OK] positive cross-module 6b: ARM64 Mach-O native exec + lean-bincheck --strict passed"
+fi
+
+# 6c. Negative cross-module (fail-closed): calling imported non-@[secret] fn MUST be rejected by checkModuleWithCallees
+if LEAN_PATH="$XMOD:$BASE_LEAN_PATH" "$LS" --arch x86_64 --format elf64 --no-main \
+  --mod-name SecretBadCallerMod compile-file "$XMOD/SecretBadCallerMod.lean" "$XMOD/SecretBadCallerMod.file.o" \
+  >"$XMOD/bad_xmod_file.log" 2>&1; then
+  echo "ERROR: lean-silicon compile-file FAILED to reject call to imported non-@[secret] callee!" >&2
+  cat "$XMOD/bad_xmod_file.log" >&2
+  exit 1
+fi
+if ! grep -q "call to non-secret/unannotated symbol 'l_SecretCalleeMod_importedPublicAdd' forbidden in @\[secret\] function" "$XMOD/bad_xmod_file.log"; then
+  echo "ERROR: negative cross-module compile-file failed for unexpected reason:" >&2
+  cat "$XMOD/bad_xmod_file.log" >&2
+  exit 1
+fi
+if LEAN_PATH="$XMOD:$BASE_LEAN_PATH" "$LS" --arch x86_64 --format elf64 --no-main \
+  compile-module SecretBadCallerMod "$XMOD/SecretBadCallerMod.mod.o" \
+  >"$XMOD/bad_xmod_mod.log" 2>&1; then
+  echo "ERROR: lean-silicon compile-module FAILED to reject call to imported non-@[secret] callee!" >&2
+  cat "$XMOD/bad_xmod_mod.log" >&2
+  exit 1
+fi
+if ! grep -q "call to non-secret/unannotated symbol 'l_SecretCalleeMod_importedPublicAdd' forbidden in @\[secret\] function" "$XMOD/bad_xmod_mod.log"; then
+  echo "ERROR: negative cross-module compile-module failed for unexpected reason:" >&2
+  cat "$XMOD/bad_xmod_mod.log" >&2
+  exit 1
+fi
+echo "  [OK] negative cross-module 6c: checkModuleWithCallees rejected imported non-@[secret] callee (compile-file & compile-module)"
 
 echo "=== ALL NATIVE @[secret] & LEAN-BINCHECK E2E GATES PASSED ==="
