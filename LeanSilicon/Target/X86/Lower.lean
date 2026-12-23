@@ -184,8 +184,8 @@ private structure Frame where
   spillDisp : Nat → Int
   /-- Byte offset `off` such that FP spill slot `s` is at `[rbp + off]`. -/
   fpSpillDisp : Nat → Int
-  /-- Byte offset `off` such that user stack slot `i` starts at `[rbp + off]`. -/
-  userSlotDisp : Array Int
+  /-- Byte offset `off` such that user stack slot `id` starts at `[rbp + off]`. -/
+  userSlotDisp : Array (Nat × Int)
 
 private def Frame.isFp (fr : Frame) (v : VReg) : Bool :=
   fr.fpVRegs.getD v false
@@ -203,12 +203,12 @@ private def computeFrame (fn : Func) (alloc fpAlloc : AllocResult) (fpVRegs : Ar
   let gprSpills := alloc.numSpills
   let fpSpills := fpAlloc.numSpills
   let mut cursor := 8 * (k + gprSpills + fpSpills)
-  let mut userDisps : Array Int := #[]
+  let mut userDisps : Array (Nat × Int) := #[]
   for slot in fn.stackSlots do
     let sz := alignUp (max slot.sizeBytes 8) 8
     let a := max slot.align 8
     cursor := alignUp (cursor + sz) a
-    userDisps := userDisps.push (-(Int.ofNat cursor))
+    userDisps := userDisps.push (slot.id, -(Int.ofNat cursor))
   let mut intParamCount : Nat := 0
   let mut fpParamCount : Nat := 0
   for pi in [0 : fn.params.size] do
@@ -374,9 +374,18 @@ private def emitEpilogue (fr : Frame) (fn : Func) : Array MItem := Id.run do
   out := out.push (.instr (.branch (.ret .b64 0#16)))
   return out
 
+private def Frame.slotDispOf (fr : Frame) (slotId : Nat) : Int :=
+  match fr.userSlotDisp.find? (·.1 == slotId) with
+  | some (_, disp) => disp
+  | none =>
+    match fr.userSlotDisp[slotId]? with
+    | some (_, disp) => disp
+    | none => fr.spillDisp 0
+
 private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
     (roStrings : Array (String × String)) (nextAux : Nat)
-    (fastOpt : Bool := false) (blkConsts : Std.HashMap VReg UInt64 := {}) :
+    (fastOpt : Bool := false) (blkConsts : Std.HashMap VReg UInt64 := {})
+    (isSecret : Bool := false) :
     Array MItem × Array (String × String) × Nat := Id.run do
   let mut out : Array MItem := #[]
   let mut strs := roStrings
@@ -804,7 +813,7 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
         out := out ++ loadPhys scratch0 (physOfVReg fr val)
         out := out.push (.instr (storeMem w scratch1 off.toInt scratch0))
   | .stackAddr dst slot =>
-    let disp := fr.userSlotDisp.getD slot 0
+    let disp := fr.slotDispOf slot
     out := out.push (.instr (.move (.lea .b64 scratch0 (memBaseDisp .rbp disp))))
     out := out ++ storePhys scratch0 (physOfVReg fr dst)
   | .globalAddr dst sym =>
@@ -858,6 +867,10 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
       out := out ++ movRI64 scratch0 (UInt64.ofNat fpIdx)
     out := out.push (.callSym sym)
     if pushBytes > 0 then
+      if isSecret then
+        out := out.push (.instr (xorRR64 scratch1 scratch1))
+        for i in [0 : overflow.size] do
+          out := out.push (.instr (storeMem .w64 .rsp (Int.ofNat (8 * i)) scratch1))
       out := out.push (.instr (aluRI64 .add .rsp (Int.ofNat pushBytes)))
     if let some d := dst then
       if retTy.isFloat then
@@ -1066,7 +1079,7 @@ def lowerFunc (fn : Func) : LoweredFunc := Id.run do
     let mut blkConsts : Std.HashMap VReg UInt64 := {}
     for ii in [0 : insLimit] do
       let ins := b.instrs[ii]!
-      let (insItems, strs', aux') := lowerInstr fr fn.symbol ins strs nextAuxLabel fastOpt blkConsts
+      let (insItems, strs', aux') := lowerInstr fr fn.symbol ins strs nextAuxLabel fastOpt blkConsts fn.secret
       out := out ++ insItems
       strs := strs'
       nextAuxLabel := aux'

@@ -64,6 +64,7 @@ extern O *lean_string_append(O *, O *);
 extern void lean_internal_panic_unreachable(void);
 extern void lean_internal_panic_overflow(void);
 extern void lean_internal_panic_out_of_memory(void);
+extern void lean_scrub_stack(size_t bytes);
 
 #define BOX(n) ((O *)(uintptr_t)(((size_t)(n) << 1) | 1))
 
@@ -353,6 +354,18 @@ static void test_panics(void) {
   expect_panic(lean_internal_panic_out_of_memory, "stop: out of memory\n", "panic_oom");
 }
 
+static void test_scrub_stack(void) {
+  volatile uint64_t canary_lo = 0x5A5A5A5A5A5A5A5AULL;
+  volatile uint64_t canary_hi = 0xA5A5A5A5A5A5A5A5ULL;
+  lean_scrub_stack(0);
+  lean_scrub_stack(64);
+  lean_scrub_stack(1024);
+  lean_scrub_stack(4096);
+  lean_scrub_stack(UINT64_MAX);
+  CHECK(canary_lo == 0x5A5A5A5A5A5A5A5AULL, "lean_scrub_stack clobbered caller canary_lo");
+  CHECK(canary_hi == 0xA5A5A5A5A5A5A5A5ULL, "lean_scrub_stack clobbered caller canary_hi");
+}
+
 int main(void) {
   test_dec_ref_cold();
   test_byte_array_push();
@@ -361,8 +374,9 @@ int main(void) {
   test_string_mk();
   test_string_append();
   test_panics();
+  test_scrub_stack();
   CHECK(rt_live == 0, "leaked objects remain at exit");
-  printf("test_mini_rc: 7 groups passed, rt_live=%llu (total_allocs=%llu)\n",
+  printf("test_mini_rc: 8 groups passed, rt_live=%llu (total_allocs=%llu)\n",
          (unsigned long long)rt_live, (unsigned long long)rt_total);
   return 0;
 }

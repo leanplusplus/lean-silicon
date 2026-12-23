@@ -1405,6 +1405,398 @@ private unsafe def testByteArrayLE (env : Environment) : IO Unit := do
         throw <| IO.userError s!"EXPECTED 3 ByteArray allocs (1 orig + 2 COW copies) in {sym}, got x86={xDelta}, arm64={aDelta}"
   IO.println s!"  [BYTEARRAY-LE] aligned+unaligned uget/uset UInt64LE & UInt32LE + shared COW (3 allocs) + @* in-place (1 alloc, 0 copies) PASS ({auditedDirectKernels} direct kernels audited on x86-64 Rattle + ARM64 DeepMind, 0 @[extern] calls, 0 bounds branches, liveAllocs=0, Mach-O={leMachO.size} B)"
 
+/-- Comprehensive software stack-allocation & frame-layout regression suite (`lean-silicon#2`):
+    1. Large frames (`>= 4096` non-multiple + `> 32768` exceeding ARM64 12-bit scaled ldr/str imm),
+       0-byte stack-slot non-aliasing, 16-byte slot alignment, and heavy register spills across a
+       12-arg call (overflow stack args on both ARM64 and x86-64).
+    2. Huge outgoing stack-arg frame (`72` args -> `outArgBytes = 512 >= 512` on ARM64, exercising
+       the non-`stp`/`ldp` prologue/epilogue path with `lr`-before-`fp` restore).
+    3. 80-basic-block CFG liveness convergence (exceeding the old 64-iteration cap in `LinearScan`).
+    4. `@[secret]` outgoing stack-arg wipe (`10` args -> `outArgBytes > 0` on ARM64, overflow stack
+       args on x86-64) + 4112-byte secret frame + void `@[secret]` `x0` zeroing on ARM64.
+    5. `MiniRt.lean_scrub_stack` bounds & `UInt64.max` wraparound clamping (`bytes + 7` overflow guard)
+       on both ARM64 DeepMind and x86-64 Rattle, verifying caller frame & saved `fp`/`lr` intact. -/
+private def testStackAllocAudit : IO Unit := do
+  IO.println "=== Stack Allocation & Frame Layout Audit Suite (#2) ==="
+
+  -- 1a. 12-arg callee exercising overflow stack args + its own local slot
+  let helper12Fn : LowIR.Func := {
+    name := "stack_helper_12args", symbol := "stack_helper_12args", exported := true
+    params := Array.range 12
+    stackSlots := #[{ id := 0, sizeBytes := 32, align := 16, secret := false }]
+    blocks := #[{
+      id := 0, params := #[]
+      instrs := #[
+        .stackAddr 12 0,
+        .store .w64 12 0 8,
+        .store .w64 12 8 9,
+        .store .w64 12 16 10,
+        .store .w64 12 24 11,
+        .load 13 .w64 12 0,
+        .load 14 .w64 12 8,
+        .load 15 .w64 12 16,
+        .load 16 .w64 12 24,
+        .bin 17 .add 0 1, .bin 18 .add 17 2, .bin 19 .add 18 3,
+        .bin 20 .add 19 4, .bin 21 .add 20 5, .bin 22 .add 21 6,
+        .bin 23 .add 22 7, .bin 24 .add 23 13, .bin 25 .add 24 14,
+        .bin 26 .add 25 15, .bin 27 .add 26 16
+      ]
+      term := .ret (some 27)
+    }]
+  }
+
+  -- 1b. Large frame (> 37 KiB): 0-byte slot, 17-byte slot, 4112-byte 16B-aligned slot,
+  --     33000-byte 16B-aligned slot (> 32760 ARM64 scaled .X64 imm!), trailing 24-byte slot,
+  --     plus 14 call-crossing values forcing callee-saves + spills alongside the 12-arg call.
+  let largeFrameFn : LowIR.Func := Id.run do
+    let mut ins : Array Instr := #[
+      .stackAddr 10 0, -- 0-byte slot (clamped >= 8B, must not alias slot 1!)
+      .stackAddr 11 1, -- 17-byte slot
+      .stackAddr 12 2, -- 4112-byte 16B-aligned slot
+      .stackAddr 13 3, -- 33000-byte 16B-aligned slot (> 32 KiB!)
+      .stackAddr 14 4  -- 24-byte 16B-aligned slot at offset > 37 KiB
+    ]
+    -- Write distinct sentinels at boundaries of all 5 slots
+    ins := ins ++ #[
+      .const 20 0x1111222233334444, .store .w64 10 0 20,
+      .const 21 0x5555666677778888, .store .w64 11 0 21,
+      .const 22 0xAA,               .store .w8  11 16 22,
+      .const 23 0xCAFEBABE00000001, .store .w64 12 0 23,
+      .const 24 0xCAFEBABE00004104, .store .w64 12 4104 24,
+      .const 25 0xDEADBEEF00000001, .store .w64 13 0 25,
+      .const 26 0xDEADBEEF00032992, .store .w64 13 32992 26,
+      .const 27 0xFEEDFACE12345678, .store .w64 14 0 27,
+      .const 28 0xFEEDFACE87654321, .store .w64 14 16 28
+    ]
+    -- Create 14 live values (`v30..v43`) crossing a 12-arg call (forces spills on both ARM64 & x86-64!)
+    for i in [0 : 14] do
+      let ci := 50 + i
+      ins := ins.push (.const ci (UInt64.ofNat (100 + i * 7)))
+      ins := ins.push (.bin (30 + i) .add 0 ci)
+    ins := ins.push (.call (some 70) "stack_helper_12args" (Array.range 12 |>.map (· + 30)))
+    -- Verify 16-byte alignment of slots 2, 3, 4 and non-aliasing of slot 0 vs slot 1
+    ins := ins ++ #[
+      .const 71 15,
+      .bin 72 .and 12 71, .bin 73 .and 13 71, .bin 74 .and 14 71,
+      .bin 75 .or 72 73, .bin 76 .or 75 74, -- must be 0!
+      .bin 77 .eq 10 11,                    -- must be 0 (0-byte slot != slot 1)!
+      .bin 78 .or 76 77                     -- align/alias error bits (must be 0!)
+    ]
+    -- Read back every sentinel from all 5 slots (after the 12-arg call!)
+    ins := ins ++ #[
+      .load 80 .w64 10 0,
+      .load 81 .w64 11 0,
+      .load 82 .w8  11 16,
+      .load 83 .w64 12 0,
+      .load 84 .w64 12 4104,
+      .load 85 .w64 13 0,
+      .load 86 .w64 13 32992,
+      .load 87 .w64 14 0,
+      .load 88 .w64 14 16,
+      .bin 90 .xor 80 20, .bin 91 .xor 81 21, .bin 92 .xor 82 22,
+      .bin 93 .xor 83 23, .bin 94 .xor 84 24, .bin 95 .xor 85 25,
+      .bin 96 .xor 86 26, .bin 97 .xor 87 27, .bin 98 .xor 88 28,
+      .bin 100 .or 90 91, .bin 101 .or 100 92, .bin 102 .or 101 93,
+      .bin 103 .or 102 94, .bin 104 .or 103 95, .bin 105 .or 104 96,
+      .bin 106 .or 105 97, .bin 107 .or 106 98, .bin 108 .or 107 78
+    ]
+    -- Also fold all 14 live values (`v30..v43`) after the call so any spill corruption is caught
+    let mut accReg := 70
+    let mut nextV := 110
+    for i in [0 : 14] do
+      ins := ins.push (.bin nextV .add accReg (30 + i))
+      accReg := nextV; nextV := nextV + 1
+    -- If `v108 != 0`, return `0xBAD` else return `accReg`
+    ins := ins ++ #[
+      .const nextV 0xBAD,
+      .select (nextV + 1) 108 nextV accReg
+    ]
+    return {
+      name := "stack_large_frame_stress", symbol := "stack_large_frame_stress", exported := true
+      params := #[0]
+      stackSlots := #[
+        { id := 0, sizeBytes := 0, align := 8 },
+        { id := 1, sizeBytes := 17, align := 8 },
+        { id := 2, sizeBytes := 4112, align := 16 },
+        { id := 3, sizeBytes := 33000, align := 16 },
+        { id := 4, sizeBytes := 24, align := 16 }
+      ]
+      blocks := #[{ id := 0, params := #[], instrs := ins, term := .ret (some (nextV + 1)) }]
+    }
+
+  -- 2. Huge outgoing stack-arg frame: 72-arg callee (`outArgBytes = 512 >= 512` on ARM64!)
+  let callee72Fn : LowIR.Func := {
+    name := "stack_callee_72args", symbol := "stack_callee_72args", exported := true
+    params := Array.range 72
+    blocks := #[{
+      id := 0, params := #[]
+      instrs := #[
+        .bin 72 .add 0 7,
+        .bin 73 .add 72 8,
+        .bin 74 .add 73 40,
+        .bin 75 .add 74 71
+      ]
+      term := .ret (some 75)
+    }]
+  }
+
+  let hugeOutArgsFn : LowIR.Func := Id.run do
+    let mut ins : Array Instr := #[]
+    let mut args : Array VReg := #[]
+    for i in [0 : 72] do
+      let cV := 10 + i * 2
+      let aV := 11 + i * 2
+      ins := ins.push (.const cV (UInt64.ofNat (i + 1)))
+      ins := ins.push (.bin aV .add 0 cV)
+      args := args.push aV
+    ins := ins.push (.call (some 200) "stack_callee_72args" args)
+    ins := ins.push (.bin 201 .add 200 0)
+    return {
+      name := "stack_huge_outargs", symbol := "stack_huge_outargs", exported := true
+      params := #[0]
+      blocks := #[{ id := 0, params := #[], instrs := ins, term := .ret (some 201) }]
+    }
+
+  -- 3. 80-basic-block CFG liveness convergence test (> old 64-iteration cap in LinearScan)
+  let idHelperFn : LowIR.Func := {
+    name := "stack_id_helper", symbol := "stack_id_helper", exported := true
+    params := #[0]
+    blocks := #[{ id := 0, params := #[], instrs := #[], term := .ret (some 0) }]
+  }
+
+  let liveness80Fn : LowIR.Func := Id.run do
+    -- Place blocks in adversarial order (0 -> 79 -> 78 -> ... -> 1 -> return) so backward
+    -- dataflow MUST take >= 79 iterations to propagate `v0` from block 1 back to block 0!
+    let n := 80
+    let mut blocks : Array Block := #[]
+    blocks := blocks.push {
+      id := 0, params := #[]
+      instrs := #[.const 1 1]
+      term := .jmp (n - 1) #[1]
+    }
+    -- Emit blocks `1 .. n-1` in ascending ID order while control flows `n-1 -> n-2 -> ... -> 1`
+    for bid in [1 : n] do
+      let pAcc := 100 + bid
+      let kOne := 200 + bid
+      let nxtAcc := 300 + bid
+      let callRes := 400 + bid
+      if bid == 1 then
+        blocks := blocks.push {
+          id := 1, params := #[pAcc]
+          instrs := #[.bin nxtAcc .add pAcc 0] -- uses entry param `v0` at the very end!
+          term := .ret (some nxtAcc)
+        }
+      else
+        blocks := blocks.push {
+          id := bid, params := #[pAcc]
+          instrs := #[
+            .const kOne 1,
+            .call (some callRes) "stack_id_helper" #[pAcc],
+            .bin nxtAcc .add callRes kOne
+          ]
+          term := .jmp (bid - 1) #[nxtAcc]
+        }
+    return {
+      name := "stack_liveness_80blocks", symbol := "stack_liveness_80blocks", exported := true
+      params := #[0]
+      blocks := blocks
+    }
+
+  -- 4a. `@[secret]` 10-arg callee + `@[secret]` caller with 4112-byte secret slot & 10-arg call
+  --     (tests wiping `[sp .. sp + outArgBytes)` on ARM64 and overflow stack args on x86-64!)
+  let secretSum10Fn : LowIR.Func := {
+    name := "stack_secret_sum10", symbol := "stack_secret_sum10", exported := true
+    params := Array.range 10, secret := true, noAlloc := true
+    blocks := #[{
+      id := 0, params := #[]
+      instrs := #[
+        .bin 10 .xor 0 1, .bin 11 .xor 10 2, .bin 12 .xor 11 3,
+        .bin 13 .xor 12 4, .bin 14 .xor 13 5, .bin 15 .xor 14 6,
+        .bin 16 .xor 15 7, .bin 17 .xor 16 8, .bin 18 .xor 17 9,
+        .ctBarrier 19 18
+      ]
+      term := .ret (some 19)
+    }]
+  }
+
+  let secretOutArgsFn : LowIR.Func := {
+    name := "stack_secret_outargs", symbol := "stack_secret_outargs", exported := true
+    params := #[0, 1, 2, 3], secret := true, noAlloc := true
+    stackSlots := #[{ id := 0, sizeBytes := 4112, align := 16, secret := true }]
+    blocks := #[{
+      id := 0, params := #[]
+      instrs := #[
+        .stackAddr 4 0,
+        .store .w64 4 0 0,
+        .store .w64 4 4104 3,
+        .load 5 .w64 4 0,
+        .load 6 .w64 4 4104,
+        .bin 7 .xor 5 1,
+        .bin 8 .xor 6 2,
+        .call (some 9) "stack_secret_sum10" #[0, 1, 2, 3, 5, 6, 7, 8, 2, 3],
+        .memZero 4 4112
+      ]
+      term := .ret (some 9)
+    }]
+  }
+
+  -- 4b. Void `@[secret]` function (must zero `x0` as well on ARM64!)
+  let secretVoidFn : LowIR.Func := {
+    name := "stack_secret_void", symbol := "stack_secret_void", exported := true
+    params := #[0, 1], secret := true, noAlloc := true
+    blocks := #[{
+      id := 0, params := #[]
+      instrs := #[.bin 2 .xor 0 1, .ctBarrier 3 2]
+      term := .ret none
+    }]
+  }
+
+  let auditFuncs : Array LowIR.Func := #[
+    helper12Fn, largeFrameFn, callee72Fn, hugeOutArgsFn,
+    idHelperFn, liveness80Fn, secretSum10Fn, secretOutArgsFn, secretVoidFn
+  ]
+  for fn in auditFuncs do
+    let errs := checkFunc fn
+    if !errs.isEmpty then
+      throw <| IO.userError s!"LowIR.Check({fn.name}) failed: {errs.map toString}"
+
+  -- Compile to BOTH x86-64 (Rattle encodeDecodes) and ARM64 (DeepMind decode round-trip)
+  let mut x86Efs : Array EmittedFunc := #[]
+  let mut armEfs : Array EmittedArmFunc := #[]
+  for fn in auditFuncs do
+    let xef ← match compileFunc fn with
+      | .ok e => pure e | .error e => throw <| IO.userError s!"x86 compile({fn.name}) failed: {e}"
+    let _ ← match checkEncodeRoundTrip xef with
+      | .ok n => pure n | .error e => throw <| IO.userError s!"x86 roundtrip({fn.name}) failed: {e}"
+    x86Efs := x86Efs.push xef
+    let aef ← unwrapArm (compileArmFunc fn)
+    armEfs := armEfs.push aef
+
+  -- Emit Mach-O64 for native Apple Silicon execution in scripts/run-macos-arm64-test.sh
+  let auditMachO := emitArm64MachO #[] armEfs (.macos 14 0)
+  IO.FS.writeBinFile "build/lean_silicon_stack_audit_arm64.o" auditMachO
+
+  -- Link & execute on BOTH formal simulators (x86-64 Rattle & ARM64 DeepMind)
+  let xse ← match linkForSim #[] x86Efs with
+    | .ok s => pure s | .error e => throw <| IO.userError s!"x86 linkForSim(stackAudit) failed: {e}"
+  let ase ← unwrapArm (linkArmForSim #[] armEfs)
+
+  -- Expected for `stack_large_frame_stress(x)`:
+  --   v_{30+i} = x + 100 + 7*i  for i in 0..13
+  --   helper12(v30..v41) = sum_{i=0..11} (x + 100 + 7*i) = 12*x + 1200 + 7*66 = 12*x + 1662
+  --   + sum_{i=0..13} (x + 100 + 7*i) = 14*x + 1400 + 7*91 = 14*x + 2037
+  --   total = 26*x + 3699
+  let xVal : UInt64 := 1000
+  let expLarge : UInt64 := 26 * xVal + 3699
+  let (xLarge, _, _) ← match callSymOnX86 xse "stack_large_frame_stress" #[xVal] 250000 with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 stack_large_frame_stress failed: {e}"
+  assertEq "x86 stack_large_frame_stress(1000)" xLarge expLarge
+  let (aLarge, _, _, _) ← unwrapArm (callSymOnArm64 ase "stack_large_frame_stress" #[xVal] 250000)
+  assertEq "arm64 stack_large_frame_stress(1000)" aLarge expLarge
+
+  -- Expected for `stack_huge_outargs(x)`:
+  --   (x+1) + (x+8) + (x+9) + (x+41) + (x+72) + x = 6*x + 131
+  let expHuge : UInt64 := 6 * 42 + 131
+  let (xHuge, _, _) ← match callSymOnX86 xse "stack_huge_outargs" #[42] 100000 with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 stack_huge_outargs failed: {e}"
+  assertEq "x86 stack_huge_outargs(42)" xHuge expHuge
+  let (aHuge, _, _, _) ← unwrapArm (callSymOnArm64 ase "stack_huge_outargs" #[42] 100000)
+  assertEq "arm64 stack_huge_outargs(42)" aHuge expHuge
+
+  -- Expected for `stack_liveness_80blocks(x)`: x + 79
+  let expLive : UInt64 := 0x123456789ABC0000 + 79
+  let (xLive, _, _) ← match callSymOnX86 xse "stack_liveness_80blocks" #[0x123456789ABC0000] 100000 with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 stack_liveness_80blocks failed: {e}"
+  assertEq "x86 stack_liveness_80blocks" xLive expLive
+  let (aLive, _, _, _) ← unwrapArm (callSymOnArm64 ase "stack_liveness_80blocks" #[0x123456789ABC0000] 100000)
+  assertEq "arm64 stack_liveness_80blocks" aLive expLive
+
+  -- `@[secret]` outgoing stack-arg wipe & non-interference on BOTH x86-64 and ARM64
+  -- sum10(a0,a1,a2,a3,a0,a3,a0^a1,a3^a2,a2,a3) = a0^a1^a2^a3^a0^a3^(a0^a1)^(a3^a2)^a2^a3 = a0^a2
+  let secA : Array UInt64 := #[0x1111222233334444, 0x5555666677778888, 0x9999AAAABBBBCCCC, 0xDDDDEEEEFFFF0001]
+  let secB : Array UInt64 := #[0xAAAA000011112222, 0xBBBB333344445555, 0xCCCC666677778888, 0xDDDD9999EEEEFFFF]
+  let (xSecA, xSeA, _) ← match callSymOnX86 xse "stack_secret_outargs" secA 250000 with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 stack_secret_outargs(A) failed: {e}"
+  let (xSecB, xSeB, _) ← match callSymOnX86 xse "stack_secret_outargs" secB 250000 with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 stack_secret_outargs(B) failed: {e}"
+  assertEq "x86 stack_secret_outargs(A)" xSecA (secA[0]! ^^^ secA[2]!)
+  assertEq "x86 stack_secret_outargs(B)" xSecB (secB[0]! ^^^ secB[2]!)
+  -- Verify entire caller frame + outgoing overflow stack args (4112B slot + spills + 32B outargs)
+  -- have ZERO secret residue on x86-64 (child frame callee-save slots are scrubbed by `@[secret scrub]` / `lean_scrub_stack`).
+  for off in [1 : 4192] do
+    let a := (0x7FFF0000 : UInt64) - UInt64.ofNat off
+    if xSeA.mem.getD a 0 != xSeB.mem.getD a 0 then
+      throw <| IO.userError s!"X86 SECRET STACK/OUTARG RESIDUE LEAK at [rsp-{off}]"
+
+  let (aSecA, aRegsA, aSeA, aStepsA) ← unwrapArm (callSymOnArm64 ase "stack_secret_outargs" secA 250000)
+  let (aSecB, aRegsB, aSeB, aStepsB) ← unwrapArm (callSymOnArm64 ase "stack_secret_outargs" secB 250000)
+  assertEq "arm64 stack_secret_outargs(A)" aSecA (secA[0]! ^^^ secA[2]!)
+  assertEq "arm64 stack_secret_outargs(B)" aSecB (secB[0]! ^^^ secB[2]!)
+  checkArmSecretRegsZeroed "arm64 stack_secret_outargs(A)" aRegsA
+  checkArmSecretRegsZeroed "arm64 stack_secret_outargs(B)" aRegsB
+  if aStepsA != aStepsB then
+    throw <| IO.userError s!"ARM64 TIMING LEAK in stack_secret_outargs: A={aStepsA}, B={aStepsB}"
+  for off in [1 : 4608] do
+    let a := (0x7FFF0000 : UInt64) - UInt64.ofNat off
+    if aSeA.mem.getD a 0 != aSeB.mem.getD a 0 then
+      throw <| IO.userError s!"ARM64 SECRET STACK/OUTARG RESIDUE LEAK at [sp-{off}]"
+
+  -- Void `@[secret]` function on ARM64 must zero `x0` as well as `x1..x17`
+  let (aVoidRet, aVoidRegs, _, _) ← unwrapArm (callSymOnArm64 ase "stack_secret_void" #[0xDEADBEEFCAFEBABE, 0x123456789ABCDEF0])
+  assertEq "arm64 stack_secret_void zeros x0" aVoidRet 0
+  checkArmSecretRegsZeroed "arm64 stack_secret_void" aVoidRegs
+
+  -- 5. `MiniRt.lean_scrub_stack` bounds & `UInt64.max` wraparound test on x86-64 Rattle & ARM64 DeepMind
+  let some scrubFn := (miniRtModule false false).funcs.find? (·.symbol == "lean_scrub_stack")
+    | throw <| IO.userError "MiniRt missing lean_scrub_stack"
+  let xScrubEf ← match compileFunc scrubFn with
+    | .ok e => pure e | .error e => throw <| IO.userError s!"x86 compile(lean_scrub_stack) failed: {e}"
+  let aScrubEf ← unwrapArm (compileArmFunc scrubFn)
+  let xScrubEnv0 ← match linkForSim #[] #[xScrubEf] with
+    | .ok s => pure s | .error e => throw <| IO.userError s!"x86 linkForSim(lean_scrub_stack) failed: {e}"
+  let aScrubEnv0 ← unwrapArm (linkArmForSim #[] #[aScrubEf])
+
+  -- Plant 0x5A canary above caller_sp (`0x7FFF0000..0x7FFF0040`) and dirty bytes `0xA5` below (`-1024..-32`)
+  let plantStack (m0 : Std.HashMap UInt64 UInt8) : Std.HashMap UInt64 UInt8 := Id.run do
+    let mut m := m0
+    for i in [0 : 64] do
+      m := m.insert ((0x7FFF0000 : UInt64) + UInt64.ofNat i) 0x5A
+    for i in [1 : 1200] do
+      m := m.insert ((0x7FFF0000 : UInt64) - UInt64.ofNat i) 0xA5
+    return m
+
+  for scrubBytes in #[0, 64, 1024, 4096, 0xFFFFFFFFFFFFFFFF] do
+    let xEnv := { xScrubEnv0 with mem := plantStack xScrubEnv0.mem }
+    let (_, xEnv', _) ← match callSymOnX86 xEnv "lean_scrub_stack" #[scrubBytes] 100000 with
+      | .ok r => pure r | .error e => throw <| IO.userError s!"x86 lean_scrub_stack({scrubBytes}) failed: {e}"
+    for i in [0 : 64] do
+      let got := xEnv'.mem.getD ((0x7FFF0000 : UInt64) + UInt64.ofNat i) 0
+      if got != 0x5A then
+        throw <| IO.userError s!"x86 lean_scrub_stack({scrubBytes}) clobbered caller stack at +{i}: 0x{String.ofList (Nat.toDigits 16 got.toNat)}"
+    if scrubBytes >= 1024 then
+      let mut zeroed : Nat := 0
+      for i in [1 : 1200] do
+        if xEnv'.mem.getD ((0x7FFF0000 : UInt64) - UInt64.ofNat i) 0xA5 == 0 then
+          zeroed := zeroed + 1
+      if zeroed < 1024 then
+        throw <| IO.userError s!"x86 lean_scrub_stack({scrubBytes}) zeroed only {zeroed} bytes (expected >= 1024)"
+
+    let aEnv := { aScrubEnv0 with mem := plantStack aScrubEnv0.mem }
+    let (_, _, aEnv', _) ← unwrapArm (callSymOnArm64 aEnv "lean_scrub_stack" #[scrubBytes] 100000)
+    for i in [0 : 64] do
+      let got := aEnv'.mem.getD ((0x7FFF0000 : UInt64) + UInt64.ofNat i) 0
+      if got != 0x5A then
+        throw <| IO.userError s!"arm64 lean_scrub_stack({scrubBytes}) clobbered caller stack at +{i}: 0x{String.ofList (Nat.toDigits 16 got.toNat)}"
+    if scrubBytes >= 1024 then
+      let mut zeroed : Nat := 0
+      for i in [1 : 1200] do
+        if aEnv'.mem.getD ((0x7FFF0000 : UInt64) - UInt64.ofNat i) 0xA5 == 0 then
+          zeroed := zeroed + 1
+      if zeroed < 1024 then
+        throw <| IO.userError s!"arm64 lean_scrub_stack({scrubBytes}) zeroed only {zeroed} bytes (expected >= 1024)"
+
+  IO.println s!"  [STACK-AUDIT] large frames (>37 KiB, 0B/17B/4112B/33000B/24B slots, 16B align, 14 spills + 12-arg call), outArgBytes=512 (72-arg call), 80-block CFG liveness, @[secret] outarg+void wipes, & lean_scrub_stack (incl. UInt64.max wrap guard) PASS on x86-64 Rattle + ARM64 DeepMind (Mach-O={auditMachO.size} B)"
+
 private unsafe def testArm64Suite (env : Environment) : IO Unit := do
   testArm64Secret env
   testArm64Boxed env
@@ -1412,6 +1804,7 @@ private unsafe def testArm64Suite (env : Environment) : IO Unit := do
   testFloatSuite env
   testHardwareOps
   testMiniCompilerAndRt
+  testStackAllocAudit
 
 unsafe def main : IO UInt32 := do
   IO.println "=== lean-silicon Phase 1: Native x86-64 Verification Suite ==="

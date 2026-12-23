@@ -226,7 +226,7 @@ private def buildFrameLayout (fn : LowIR.Func) (alloc fpAlloc : AllocResult) (fp
   let mut slotOffsets : Array (Nat × Nat × Nat × Bool) := #[]
   for slot in fn.stackSlots do
     let a := max 8 slot.align
-    let sz := ((slot.sizeBytes + a - 1) / a) * a
+    let sz := ((max slot.sizeBytes 8 + a - 1) / a) * a
     cursor := ((cursor + a - 1) / a) * a
     slotOffsets := slotOffsets.push (slot.id, cursor, sz, slot.secret)
     cursor := cursor + sz
@@ -473,23 +473,36 @@ private def emitEpilogue (fn : LowIR.Func) (fl : ArmFrameLayout)
     else
       out := out ++ loadLoc fl .x0 (alloc.locOf rv)
   if fn.secret then
+    -- Zero any outgoing stack-argument area `[sp .. sp + outArgBytes)` if present
+    let outWords := fl.outArgBytes / 8
+    for i in [:outWords] do
+      out := out ++ storeMem .X64 .xzr .sp (Int.ofNat (i * 8)) scratch3
     -- Zero every spill slot and local stack slot in `[x29 + spillBase .. x29 + frameAboveFP)`
     let wipeWords := (fl.frameAboveFP - fl.spillBase) / 8
     for i in [:wipeWords] do
       let off := fl.spillBase + i * 8
       out := out ++ storeMem .X64 .xzr .fp (Int.ofNat off) scratch3
+    -- Zero `x0` as well on void secret returns so no secret intermediate leaks in `x0`
+    if retVal.isNone then
+      out := out.push (.instr (.moveWide .W64 .MOVZ .x0 0#16 0))
     -- Zero all caller-saved registers except return register `x0` (and never `x18`)
     for r in secretClobberRegs do
       out := out.push (.instr (.moveWide .W64 .MOVZ r 0#16 0))
   for (r, off) in fl.calleeOffsets do
     out := out ++ loadMem .X64 r .fp (Int.ofNat off) scratch3
+    if fn.secret then
+      out := out ++ storeMem .X64 .xzr .fp (Int.ofNat off) scratch3
   for (vr, off) in fl.fpCalleeOffsets do
     out := out ++ loadSimdMem .D64 vr .fp (Int.ofNat off) scratch3
+    if fn.secret then
+      out := out ++ storeMem .X64 .xzr .fp (Int.ofNat off) scratch3
   if fl.outArgBytes < 512 && fl.outArgBytes % 8 == 0 then
     out := out.push (.instr (.ldp .W64 false .fp .lr (.Offset .sp (BitVec.ofNat 64 fl.outArgBytes))))
   else
     out := out ++ loadMem .X64 .lr .fp 8 scratch3 ++ loadMem .X64 .fp .fp 0 scratch3
   out := out ++ addSubImmOrReg false .sp .sp fl.totalFrame scratch3
+  if fn.secret && fl.totalFrame >= 4096 && !(fl.totalFrame < 4096 * 4096 && fl.totalFrame % 4096 == 0) then
+    out := out.push (.instr (.moveWide .W64 .MOVZ scratch3 0#16 0))
   out := out.push (.instr (.ret .lr))
   return out
 

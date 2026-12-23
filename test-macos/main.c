@@ -57,6 +57,12 @@ extern uint64_t ba_le_aligned_unaligned(uint64_t seed);
 extern uint64_t ba_le_cow_shared(uint64_t seed);
 extern uint64_t ba_le_unique_inplace(uint64_t seed);
 
+/* Stack allocation & frame layout audit module (#2) */
+extern uint64_t stack_large_frame_stress(uint64_t x);
+extern uint64_t stack_huge_outargs(uint64_t x);
+extern uint64_t stack_liveness_80blocks(uint64_t x);
+extern uint64_t stack_secret_outargs(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+
 /* Float / Float32 / FloatArray module emitted natively by lean-silicon ARM64 backend */
 extern void *initialize_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures(uint8_t builtin);
 extern double lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f64Arith(double a, double b, double c);
@@ -233,6 +239,16 @@ int main(void) {
     check_eq("testFloatArrayDot(10)==770",
       lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_testFloatArrayDot(10ULL), 770ULL);
   }
+
+  /* 4. Stack allocation & frame layout audit (#2) on real Apple Silicon ARM64 */
+  printf("--- Stack Allocation & Frame Layout Audit (#2) on Real Apple Silicon ---\n");
+  check_eq("stack_large_frame_stress(1000)", stack_large_frame_stress(1000ULL), 26ULL * 1000ULL + 3699ULL);
+  check_eq("stack_huge_outargs(42)", stack_huge_outargs(42ULL), 6ULL * 42ULL + 131ULL);
+  check_eq("stack_liveness_80blocks", stack_liveness_80blocks(0x123456789ABC0000ULL), 0x123456789ABC0000ULL + 79ULL);
+  check_eq("stack_secret_outargs",
+    stack_secret_outargs(0x1111222233334444ULL, 0x5555666677778888ULL,
+                         0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL),
+    0x1111222233334444ULL ^ 0x9999AAAABBBBCCCCULL);
 
   if (failures == 0) {
     printf("=== ALL APPLE SILICON ARM64 + REAL libleanshared.dylib TESTS PASSED ===\n");

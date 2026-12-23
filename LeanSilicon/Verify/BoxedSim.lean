@@ -116,7 +116,7 @@ private def runProgFast : Prog Regs → FastMem → Option (Regs × FastMem)
     | .store _ bytes =>
       let m' := bytes.foldl (fun acc (a, b) => acc.insert (UInt64.ofNat a) (UInt8.ofNat b.toNat)) m
       runProgFast (k ()) m'
-    | .fence _ => runProgFast (k ()) m
+    | .fence _ | .changeTlb _ => runProgFast (k ()) m
     | _ => none
 
 private def stepFast (r : Regs) (m : FastMem) : Option (Regs × FastMem) := do

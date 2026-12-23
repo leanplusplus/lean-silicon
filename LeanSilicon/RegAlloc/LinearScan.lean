@@ -201,11 +201,12 @@ def computeIntervals (cfg : PoolConfig) (fn : Func) : Array LiveInterval := Id.r
     blockGen := blockGen.set! bi gen
     blockKill := blockKill.set! bi kill
 
-  -- Backward dataflow liveness fixed point over `fn.blocks` (total bounded loop for kernel reduction)
+  -- Backward dataflow liveness fixed point over `fn.blocks` (total bounded loop for kernel reduction;
+  -- `nBlocks + 2` guarantees full convergence even on >64-block CFGs while staying tiny on small proofs)
   let mut liveIn : Array BitSet := Array.replicate nBlocks (bsEmpty nWords)
   let mut liveOut : Array BitSet := Array.replicate nBlocks (bsEmpty nWords)
   let mut changed := true
-  let maxIters := min (nBlocks + 2) 64
+  let maxIters := nBlocks + 2
   for _ in [0 : maxIters] do
     if changed then
       changed := false

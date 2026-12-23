@@ -518,7 +518,141 @@ local elab "compat_compile_imported_decls " declNames:term:max : term => do
               let checkedAfterU ← Lean.Compiler.LCNF.withPhase .mono <|
                 Lean.Compiler.LCNF.Uniqueness.checkAndStrip checkedBefore
               if needS then
-                Lean.Compiler.LCNF.withPhase .mono <| Lean.Compiler.LCNF.Secret.checkAndStrip checkedAfterU
+                -- `Secret.checkAndStrip` calls `secretPubResultExt.tag` / `secretFnExt.tag` which
+                -- panics if `declName` already belongs to an imported module (`env.getModuleIdxFor?`).
+                -- Imported `@[secret]` decls were already checked & tagged when their `.olean` was
+                -- built; strip `lcDeclassify` and stamp `.unique` on secret heap types without
+                -- re-tagging imported declarations.
+                let envNow ← getEnv
+                let allImported := checkedAfterU.all (·.all fun d => (envNow.getModuleIdxFor? d.name).isSome)
+                if !allImported then
+                  Lean.Compiler.LCNF.withPhase .mono <| Lean.Compiler.LCNF.Secret.checkAndStrip checkedAfterU
+                else
+                  Lean.Compiler.LCNF.withPhase .mono do
+                    let isSecretHeapTy (ty : Expr) : CoreM Bool := do
+                      let env ← getEnv
+                      let fn := ty.consumeMData.getAppFn.consumeMData
+                      match fn with
+                      | .const n _ => return Lean.Compiler.LCNF.Secret.isSecretTypeOrBuf env n
+                      | _ => return false
+                    let castWord? (t : Expr) : Option (Name × Name) :=
+                      if t.isConstOf ``USize then some (``USize.toUInt64, ``UInt64.toUSize)
+                      else if t.isConstOf ``UInt8 then some (``UInt8.toUInt64, ``UInt64.toUInt8)
+                      else if t.isConstOf ``UInt16 then some (``UInt16.toUInt64, ``UInt64.toUInt16)
+                      else if t.isConstOf ``UInt32 then some (``UInt32.toUInt64, ``UInt64.toUInt32)
+                      else none
+                    let extractDeclassify? (val : Lean.Compiler.LCNF.LetValue .pure) : Option (Lean.Compiler.LCNF.Arg .pure) :=
+                      match val with
+                      | .const f _ args =>
+                        if f == ``lcDeclassify && args.size == 3 then some args[2]!
+                        else if f == ``lcDeclassify ++ `_redArg && args.size == 1 then some args[0]!
+                        else none
+                      | _ => none
+                    let rec stripCode (fuel : Nat) (subst : Lean.Compiler.LCNF.FVarSubst .pure)
+                        (code : Lean.Compiler.LCNF.Code .pure) :
+                        Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Code .pure × Lean.Compiler.LCNF.FVarSubst .pure) := do
+                      match fuel with
+                      | 0 => return (code, subst)
+                      | fuel + 1 =>
+                      match code with
+                      | .let ld k =>
+                        if let some rawArg := extractDeclassify? ld.value then
+                          let valArg := match rawArg with
+                            | .fvar y => (subst[y]?).getD (.fvar y)
+                            | a => a
+                          if ld.type.isConstOf ``UInt64 then
+                            let ld ← ld.updateValue (.const `CT.barrier64 [] #[valArg])
+                            let (k', s') ← stripCode fuel subst k
+                            return (code.updateLet! ld k', s')
+                          else if let some (toU64, fromU64) := castWord? ld.type then
+                            let u64Ty := mkConst ``UInt64
+                            let d1 ← Lean.Compiler.LCNF.mkLetDecl (← Lean.Compiler.LCNF.mkFreshBinderName `_x) u64Ty (.const toU64 [] #[valArg])
+                            let d2 ← Lean.Compiler.LCNF.mkLetDecl (← Lean.Compiler.LCNF.mkFreshBinderName `_x) u64Ty (.const `CT.barrier64 [] #[.fvar d1.fvarId])
+                            let ld ← ld.updateValue (.const fromU64 [] #[.fvar d2.fvarId])
+                            let (k', s') ← stripCode fuel subst k
+                            return (.let d1 (.let d2 (.let ld k')), s')
+                          else
+                            Lean.Compiler.LCNF.eraseLetDecl ld
+                            stripCode fuel (subst.insert ld.fvarId valArg) k
+                        else
+                          let (k', s') ← stripCode fuel subst k
+                          return (code.updateLet! ld k', s')
+                      | .fun fd k =>
+                        let (v', s1) ← stripCode fuel subst fd.value
+                        let fd ← fd.updateValue v'
+                        let (k', s2) ← stripCode fuel s1 k
+                        return (code.updateFun! fd k', s2)
+                      | .jp jd k =>
+                        let (v', s1) ← stripCode fuel subst jd.value
+                        let jd ← jd.updateValue v'
+                        let (k', s2) ← stripCode fuel s1 k
+                        return (code.updateFun! jd k', s2)
+                      | .cases cs =>
+                        let mut sCur := subst
+                        let mut alts' := #[]
+                        for alt in cs.alts do
+                          let (ac', sNext) ← stripCode fuel sCur alt.getCode
+                          sCur := sNext
+                          alts' := alts'.push (alt.updateCode ac')
+                        return (code.updateAlts! alts', sCur)
+                      | _ => return (code, subst)
+                    let rec stampCode (fuel : Nat) (code : Lean.Compiler.LCNF.Code .pure) :
+                        Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Code .pure) := do
+                      match fuel with
+                      | 0 => return code
+                      | fuel + 1 =>
+                      match code with
+                      | .let ld k =>
+                        let isConstOrLit := match ld.value with
+                          | .const _ _ args => args.isEmpty
+                          | .lit _ | .erased => true
+                          | _ => false
+                        let ld ← if !isConstOrLit && !ld.isUnique && (← isSecretHeapTy ld.type) then
+                            ld.updateOwn .unique
+                          else pure ld
+                        return code.updateLet! ld (← stampCode fuel k)
+                      | .fun fd k =>
+                        let fd ← fd.updateValue (← stampCode fuel fd.value)
+                        return code.updateFun! fd (← stampCode fuel k)
+                      | .jp jd k =>
+                        let ps ← jd.params.mapM fun p => do
+                          if !p.borrow && !p.isUnique && (← isSecretHeapTy p.type) then
+                            p.updateOwn .unique
+                          else pure p
+                        let jd ← jd.update jd.type ps (← stampCode fuel jd.value)
+                        return code.updateFun! jd (← stampCode fuel k)
+                      | .cases cs =>
+                        let alts ← cs.alts.mapM fun alt => do
+                          match alt with
+                          | .alt ctorName ps k =>
+                            let ps ← ps.mapM fun p => do
+                              if !p.borrow && !p.isUnique && (← isSecretHeapTy p.type) then
+                                p.updateOwn .unique
+                              else pure p
+                            return .alt ctorName ps (← stampCode fuel k)
+                          | .default k => return .default (← stampCode fuel k)
+                        return code.updateAlts! alts
+                      | _ => return code
+                    checkedAfterU.mapM fun scc => scc.mapM fun d => do
+                      if Lean.Compiler.LCNF.Uniqueness.isFailedDecl (← getEnv) d.name then return d
+                      let d ← match d.value with
+                        | .code c =>
+                          let (c', s') ← stripCode 100000 {} c
+                          let c'' ← if s'.isEmpty then pure c' else Lean.Compiler.LCNF.replaceFVars c' s' (translator := false)
+                          Lean.Compiler.LCNF.Decl.elimDeadVars { d with value := .code c'' }
+                        | _ => pure d
+                      let ps ← d.params.mapM fun p => do
+                        if !p.borrow && !p.isUnique && (← isSecretHeapTy p.type) then
+                          p.updateOwn .unique
+                        else pure p
+                      let resOwn ←
+                        if !d.params.isEmpty && d.resultOwn != .unique && (← isSecretHeapTy d.type.getForallBody) then
+                          pure .unique
+                        else pure d.resultOwn
+                      let val ← match d.value with
+                        | .code c => pure (.code (← stampCode 100000 c))
+                        | v => pure v
+                      return { d with params := ps, resultOwn := resOwn, value := val }
               else pure checkedAfterU
             else pure #[]
           let uncheckedSccs ← uncheckedAcc.mapM (runPart .pure .pure beforeExtract)

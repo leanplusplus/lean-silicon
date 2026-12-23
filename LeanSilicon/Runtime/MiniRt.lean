@@ -836,9 +836,10 @@ private def miniObjectFuncs : Array Func := #[
     let bytes := p[0]!
     let slot ← allocSlot 1024 8
     let base ← slotAddr slot
-    let nw0 ← bin .lshr (← bin .add bytes (← k 7)) (← k 3)
-    let tooMany ← bin .ugt nw0 (← k 128)
-    let nw ← sel tooMany (← k 128) nw0
+    -- Clamp BEFORE adding 7 so `bytes > UInt64.max - 7` never wraps to 0 words.
+    let tooMany ← bin .ugt bytes (← k 1024)
+    let clamped ← sel tooMany (← k 1024) bytes
+    let nw ← bin .lshr (← bin .add clamped (← k 7)) (← k 3)
     let start ← bin .sub (← k 128) nw
     let zero ← k 0
     let _ ← loop1 start (fun i => do bin .ult i (← k 128)) fun i => do
