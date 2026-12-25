@@ -1,0 +1,6 @@
+AArch64 swp-lse
+(* swp-loop with SWPAL. *)
+{ x=0; 0:X9=x; 0:X10=1; 1:X9=x; 1:X10=1; }
+ P0                  | P1                  ;
+ SWPAL W10,W11,[X9]  | SWPAL W10,W11,[X9]  ;
+forall (x=1 /\ ((0:X11=0 /\ 1:X11=1) \/ (0:X11=1 /\ 1:X11=0)))

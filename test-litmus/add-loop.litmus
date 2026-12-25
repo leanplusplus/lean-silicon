@@ -1,0 +1,11 @@
+AArch64 add-loop
+(* Two concurrent .add loops: no lost update. *)
+{ x=0; 0:X9=x; 0:X10=1; 1:X9=x; 1:X10=2; }
+ P0                 | P1                 ;
+ L0:                | L1:                ;
+ LDAXR W11,[X9]     | LDAXR W11,[X9]     ;
+ ADD W12,W11,W10    | ADD W12,W11,W10    ;
+ STLXR W17,W12,[X9] | STLXR W17,W12,[X9] ;
+ CBNZ W17,L0        | CBNZ W17,L1        ;
+ DMB ISH            | DMB ISH            ;
+forall (x=3 /\ ((0:X11=0 /\ 1:X11=1) \/ (0:X11=2 /\ 1:X11=0)))

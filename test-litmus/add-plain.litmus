@@ -1,0 +1,8 @@
+AArch64 add-plain
+(* Control: plain load/add/store loses updates. *)
+{ x=0; 0:X9=x; 0:X10=1; 1:X9=x; 1:X10=2; }
+ P0                  | P1                  ;
+ LDR W11,[X9]        | LDR W11,[X9]        ;
+ ADD W12,W11,W10     | ADD W12,W11,W10     ;
+ STR W12,[X9]        | STR W12,[X9]        ;
+forall (x=3)

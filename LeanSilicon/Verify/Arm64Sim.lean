@@ -74,6 +74,9 @@ structure ArmSimEnv where
   liveAllocs : Nat := 0
   totalAllocs : Nat := 0
   totalFrees : Nat := 0
+  /-- Pending store-exclusive outcomes (`true` = `STXR`/`STLXR` fails), consumed one per executed
+      store-exclusive. Empty means every one succeeds. -/
+  exclFails : List Bool := []
 
 private def alignU64 (n align : UInt64) : UInt64 :=
   if align <= 1 then n else ((n + align - 1) / align) * align
@@ -191,8 +194,8 @@ private def simdMemWidthLen : SimdMemSize → Nat
 /-- Execute a single ARM64 instruction via DeepMind's trusted `Arm64.decode` and `Arm64.execInstPure`,
     materializing updated registers (GPR + SIMD/FP `d0..d31`) and any written bytes back into O(1) flat state. -/
 private def stepArmFast (regs : Array UInt64) (vregs : Array UInt64) (sp pc : UInt64)
-    (pstate : PState) (mem : FastMem) :
-    Except String (Array UInt64 × Array UInt64 × UInt64 × UInt64 × PState × FastMem) := do
+    (pstate : PState) (mem : FastMem) (exclFails : List Bool := []) :
+    Except String (Array UInt64 × Array UInt64 × UInt64 × UInt64 × PState × FastMem × List Bool) := do
   let word := BitVec.ofNat 32 (fmReadU32LE mem pc)
   let some inst := _root_.Arm64.decode word
     | throw s!"Arm64Sim: decode failed at pc=0x{String.ofList (Nat.toDigits 16 pc.toNat)} word=0x{String.ofList (Nat.toDigits 16 word.toNat)}"
@@ -210,6 +213,7 @@ private def stepArmFast (regs : Array UInt64) (vregs : Array UInt64) (sp pc : UI
     pstate := pstate
     mem := armMem
     os := ()
+    exclFails := exclFails
   }
   let s1 := _root_.Arm64.execInstPure inst s0
   if s1.status != .Running then
@@ -247,7 +251,7 @@ private def stepArmFast (regs : Array UInt64) (vregs : Array UInt64) (sp pc : UI
   | .stxr sz _ _ rn _ =>
     newMem := syncRange newMem (readRegFromArr regs sp rn) (memWidthLen sz)
   | _ => pure ()
-  return (newRegs, newVRegs, newSp, newPc, s1.pstate, newMem)
+  return (newRegs, newVRegs, newSp, newPc, s1.pstate, newMem, s1.exclFails)
 
 -- Formal Lean heap helpers (exact lean.h 64-bit layout)
 private def simAlloc (se : ArmSimEnv) (sz : Nat) : UInt64 × ArmSimEnv := Id.run do
@@ -651,13 +655,14 @@ partial def callAddrOnArm64 (se : ArmSimEnv) (entryAddr : UInt64) (args : Array 
       pc := callerRet
       continue
 
-    let (regs', vregs', sp', pc', ps', mem') ← stepArmFast regs vregs sp pc pstate curSe.mem
+    let (regs', vregs', sp', pc', ps', mem', ef') ←
+      stepArmFast regs vregs sp pc pstate curSe.mem curSe.exclFails
     regs := regs'
     vregs := vregs'
     sp := sp'
     pc := pc'
     pstate := ps'
-    curSe := { curSe with mem := mem' }
+    curSe := { curSe with mem := mem', exclFails := ef' }
     steps := steps + 1
 
   throw s!"Arm64Sim: exceeded maxSteps ({maxSteps})"
