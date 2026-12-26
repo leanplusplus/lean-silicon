@@ -87,8 +87,9 @@ private def isCondBranch : ArmItem → Bool
   | _ => false
 
 /-- Emit an ARM64 function with O(1) dense label resolution and monotonic ±1 MiB -> ±128 MiB
-    conditional-branch relaxation, encoding & verifying every word via DeepMind `Arm64.encode`/`decode`. -/
-def emitArmFunc (lf : LoweredArmFunc) : Except String EmittedArmFunc := do
+    conditional-branch relaxation, encoding & verifying every word via DeepMind `Arm64.encode`/`decode`.
+    Fails if any final instruction is not allowed at level `arch` (`checkArmArch`). -/
+def emitArmFunc (lf : LoweredArmFunc) (arch : ArmArch := .lse) : Except String EmittedArmFunc := do
   -- Count labels and conditional branches
   let mut maxLbl : Nat := 0
   let mut numCond : Nat := 0
@@ -237,6 +238,12 @@ def emitArmFunc (lf : LoweredArmFunc) : Except String EmittedArmFunc := do
       relocs := relocs.push { offset := curOff, symbol := sym, kind := .pageoff12 }
       curOff := curOff + 4
 
+  if arch != .lse then
+    for i in insns do
+      match checkArmArch arch i.instr with
+      | .ok () => pure ()
+      | .error e => throw s!"{lf.name}+0x{String.ofList (Nat.toDigits 16 i.offset)}: {e}"
+
   return {
     name := lf.name
     symbol := lf.symbol
@@ -250,7 +257,7 @@ def emitArmFunc (lf : LoweredArmFunc) : Except String EmittedArmFunc := do
   }
 
 /-- Compile a `LowIR.Func` directly to ARM64 machine code verified by DeepMind's `Arm64.decode`. -/
-def compileArmFunc (fn : LowIR.Func) : Except String EmittedArmFunc :=
-  emitArmFunc (lowerArmFunc fn)
+def compileArmFunc (fn : LowIR.Func) (arch : ArmArch := .lse) : Except String EmittedArmFunc :=
+  emitArmFunc (lowerArmFunc fn arch) arch
 
 end LeanSilicon.Target.ARM64

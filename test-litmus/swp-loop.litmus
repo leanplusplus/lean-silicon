@@ -1,0 +1,10 @@
+AArch64 swp-loop
+(* Two concurrent .swp loops: exactly one winner. *)
+{ x=0; 0:X9=x; 0:X10=1; 1:X9=x; 1:X10=1; }
+ P0                  | P1                  ;
+ L0:                 | L1:                 ;
+ LDAXR W11,[X9]      | LDAXR W11,[X9]      ;
+ STLXR W17,W10,[X9]  | STLXR W17,W10,[X9]  ;
+ CBNZ W17,L0         | CBNZ W17,L1         ;
+ DMB ISH             | DMB ISH             ;
+forall (x=1 /\ ((0:X11=0 /\ 1:X11=1) \/ (0:X11=1 /\ 1:X11=0)))

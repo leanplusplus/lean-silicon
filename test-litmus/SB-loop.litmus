@@ -1,0 +1,13 @@
+AArch64 SB-loop
+(* Store, .swp loop on a private location, load: no store buffering. *)
+{ 0:X1=x; 0:X9=z; 0:X3=y; 0:X10=1; 1:X1=y; 1:X9=w; 1:X3=x; 1:X10=1; }
+ P0                 | P1                 ;
+ MOV W0,#1          | MOV W0,#1          ;
+ STR W0,[X1]        | STR W0,[X1]        ;
+ L0:                | L1:                ;
+ LDAXR W11,[X9]     | LDAXR W11,[X9]     ;
+ STLXR W17,W10,[X9] | STLXR W17,W10,[X9] ;
+ CBNZ W17,L0        | CBNZ W17,L1        ;
+ DMB ISH            | DMB ISH            ;
+ LDR W2,[X3]        | LDR W2,[X3]        ;
+exists (0:X2=0 /\ 1:X2=0)
