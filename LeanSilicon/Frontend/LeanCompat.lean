@@ -3,7 +3,6 @@
   SPDX-License-Identifier: AGPL-3.0-or-later
 -/
 import Lean
-import Lean.Compiler.LCNF.EmitC
 import Lean.Compiler.LCNF.EmitUtil
 import Lean.Compiler.LCNF.SimpleGroundExpr
 
@@ -103,6 +102,242 @@ local elab "compat_is_uniqueness_failed " env:term:max declName:term:max : term 
     Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.Uniqueness.isFailedDecl $env $declName)) none
   else
     Elab.Term.elabTerm (← `(let _ := ($env, $declName); false)) none
+
+/-- Version-adaptive check whether `Decl .impure` returns an `@*` unique object cell (`resultOwn == .unique`). -/
+local elab "compat_decl_has_unique_obj_result " d:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.Ownership.unique then
+    Elab.Term.elabTerm
+      (← `((($d).type == Lean.Compiler.LCNF.ImpureType.object ||
+            ($d).type == Lean.Compiler.LCNF.ImpureType.tobject) &&
+           ($d).resultOwn == Lean.Compiler.LCNF.Ownership.unique))
+      none
+  else
+    Elab.Term.elabTerm (← `(let _ := $d; false)) none
+
+/-! ## Portable `UnboxScalars` Metadata (`v4.38.0-lnpp.4+` & Backward-Compatible No-Op on `v4.35.0`) -/
+
+/-- Portable mirror of `Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy`. -/
+inductive UnboxScalarTyCompat where
+  | uint8
+  | uint16
+  | uint32
+  | uint64
+  | usize
+  | float
+  | float32
+  deriving Inhabited, BEq, DecidableEq, Hashable, Repr
+
+namespace UnboxScalarTyCompat
+
+def isFloat : UnboxScalarTyCompat → Bool
+  | .float | .float32 => true
+  | _ => false
+
+def byteSize : UnboxScalarTyCompat → Nat
+  | .uint8   => 1
+  | .uint16  => 2
+  | .uint32  => 4
+  | .uint64  => 8
+  | .usize   => 8
+  | .float   => 8
+  | .float32 => 4
+
+end UnboxScalarTyCompat
+
+/-- Portable mirror of `Lean.Compiler.LCNF.UnboxScalars.ScalarFieldSlot`. -/
+structure ScalarFieldSlotCompat where
+  isUsize : Bool
+  wordIdx : Nat
+  byteOffset : Nat
+  ty : UnboxScalarTyCompat
+  deriving Inhabited, BEq, Hashable, Repr
+
+/-- Portable mirror of `Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape`. -/
+inductive UnboxReturnShapeCompat where
+  | unitVal
+  | boxedScalar (ty : UnboxScalarTyCompat)
+  | scalarCtor (cidx : Nat) (numUsize : Nat) (ssize : Nat) (fields : Array ScalarFieldSlotCompat)
+  | objCtor (cidx : Nat) (fields : Array UnboxReturnShapeCompat)
+  | optionShape (inner : UnboxReturnShapeCompat)
+  deriving Inhabited, BEq, Hashable, Repr
+
+namespace UnboxReturnShapeCompat
+
+partial def flatten : UnboxReturnShapeCompat → Array UnboxScalarTyCompat
+  | .unitVal => #[]
+  | .boxedScalar ty => #[ty]
+  | .scalarCtor _ _ _ fields => fields.map (·.ty)
+  | .objCtor _ fields => fields.foldl (init := #[]) fun acc f => acc ++ f.flatten
+  | .optionShape inner => #[.uint8] ++ inner.flatten
+
+partial def leafCount : UnboxReturnShapeCompat → Nat
+  | .unitVal => 0
+  | .boxedScalar _ => 1
+  | .scalarCtor _ _ _ fields => fields.size
+  | .objCtor _ fields => fields.foldl (init := 0) fun acc f => acc + f.leafCount
+  | .optionShape inner => 1 + inner.leafCount
+
+end UnboxReturnShapeCompat
+
+/-- Portable mirror of `Lean.Compiler.LCNF.UnboxScalars.UnboxLeafExpr`. -/
+inductive UnboxLeafExprCompat where
+  | fvar (x : FVarId)
+  | lit (bits : UInt64) (ty : UnboxScalarTyCompat)
+  | callLeaf (callId : FVarId) (leafIdx : Nat)
+  | unpackObj (x : FVarId) (sub : UnboxReturnShapeCompat)
+  deriving Inhabited, BEq
+
+/-- Portable mirror of `Lean.Compiler.LCNF.UnboxScalars.UnboxRetExpr`. -/
+inductive UnboxRetExprCompat where
+  | structVar (x : FVarId)
+  | leaves (vals : Array UnboxLeafExprCompat)
+  deriving Inhabited
+
+/-- Portable mirror of `Lean.Compiler.LCNF.UnboxScalars.CallerUnboxCall`. -/
+structure CallerUnboxCallCompat where
+  callLetId : FVarId
+  calleeName : Name
+  shape : UnboxReturnShapeCompat
+  virtVars : FVarIdSet
+  leafReads : Std.HashMap FVarId Nat
+  knownShared : FVarIdSet := {}
+  knownErased : FVarIdSet := {}
+  optionTagLeaves : Std.HashMap FVarId Nat := {}
+  virtSubtreeMap : Std.HashMap FVarId (UnboxReturnShapeCompat × Nat) := {}
+  ctorConsumers : FVarIdSet := {}
+  deriving Inhabited
+
+/-- Portable mirror of `Lean.Compiler.LCNF.UnboxScalars.CalleeUnboxPlan`. -/
+structure CalleeUnboxPlanCompat where
+  shape : UnboxReturnShapeCompat
+  elidedLets : FVarIdSet
+  elidedScalarWrites : FVarIdSet
+  forwardedCalls : Std.HashMap FVarId Name
+  unboxedJpParams : FVarIdSet
+  retExprs : Std.HashMap FVarId UnboxRetExprCompat
+  callerCalls : Array CallerUnboxCallCompat := #[]
+  deriving Inhabited
+
+local elab "compat_has_unbox_scalars" : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? then
+    Elab.Term.elabTerm (← `(true)) none
+  else
+    Elab.Term.elabTerm (← `(false)) none
+
+local elab "compat_is_unbox_scalars_enabled " opts:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.compiler.unboxScalars then
+    Elab.Term.elabTerm (← `(Lean.Compiler.LCNF.compiler.unboxScalars.get $opts)) none
+  else
+    Elab.Term.elabTerm (← `(let _ := $opts; false)) none
+
+local elab "compat_get_unbox_return_shape " env:term:max declName:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? then
+    Elab.Term.elabTerm
+      (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
+            | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
+            | .uint64 => .uint64 | .usize => .usize | .float => .float | .float32 => .float32
+          let rec convShape : Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape → UnboxReturnShapeCompat
+            | .unitVal => .unitVal
+            | .boxedScalar t => .boxedScalar (convTy t)
+            | .scalarCtor c u s fs =>
+              .scalarCtor c u s (fs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .objCtor c fs => .objCtor c (fs.map convShape)
+            | .optionShape inner => .optionShape (convShape inner)
+          (Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? $env $declName).map convShape))
+      none
+  else
+    Elab.Term.elabTerm (← `(let _ := ($env, $declName); (none : Option UnboxReturnShapeCompat))) none
+
+local elab "compat_analyze_caller_unbox_calls " env:term:max decl:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.analyzeCallerUnboxCalls then
+    Elab.Term.elabTerm
+      (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
+            | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
+            | .uint64 => .uint64 | .usize => .usize | .float => .float | .float32 => .float32
+          let rec convShape : Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape → UnboxReturnShapeCompat
+            | .unitVal => .unitVal
+            | .boxedScalar t => .boxedScalar (convTy t)
+            | .scalarCtor c u s fs =>
+              .scalarCtor c u s (fs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .objCtor c fs => .objCtor c (fs.map convShape)
+            | .optionShape inner => .optionShape (convShape inner)
+          let convCall (uc : Lean.Compiler.LCNF.UnboxScalars.CallerUnboxCall) : CallerUnboxCallCompat :=
+            let subMap := uc.virtSubtreeMap.fold (init := ({} : Std.HashMap FVarId (UnboxReturnShapeCompat × Nat)))
+              fun acc fv (sh, bIdx) => acc.insert fv (convShape sh, bIdx)
+            { callLetId := uc.callLetId
+              calleeName := uc.calleeName
+              shape := convShape uc.shape
+              virtVars := uc.virtVars
+              leafReads := uc.leafReads
+              knownShared := uc.knownShared
+              knownErased := uc.knownErased
+              optionTagLeaves := uc.optionTagLeaves
+              virtSubtreeMap := subMap
+              ctorConsumers := uc.ctorConsumers }
+          (Lean.Compiler.LCNF.UnboxScalars.analyzeCallerUnboxCalls $env $decl).map convCall))
+      none
+  else
+    Elab.Term.elabTerm (← `(let _ := ($env, $decl); (#[] : Array CallerUnboxCallCompat))) none
+
+local elab "compat_build_callee_unbox_plan " env:term:max decl:term:max : term => do
+  let curEnv ← getEnv
+  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.buildCalleePlan then
+    Elab.Term.elabTerm
+      (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
+            | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
+            | .uint64 => .uint64 | .usize => .usize | .float => .float | .float32 => .float32
+          let rec convShape : Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape → UnboxReturnShapeCompat
+            | .unitVal => .unitVal
+            | .boxedScalar t => .boxedScalar (convTy t)
+            | .scalarCtor c u s fs =>
+              .scalarCtor c u s (fs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .objCtor c fs => .objCtor c (fs.map convShape)
+            | .optionShape inner => .optionShape (convShape inner)
+          let convLeaf : Lean.Compiler.LCNF.UnboxScalars.UnboxLeafExpr → UnboxLeafExprCompat
+            | .fvar x => .fvar x
+            | .lit b t => .lit b (convTy t)
+            | .callLeaf cid idx => .callLeaf cid idx
+            | .unpackObj x sub => .unpackObj x (convShape sub)
+          let convRet : Lean.Compiler.LCNF.UnboxScalars.UnboxRetExpr → UnboxRetExprCompat
+            | .structVar x => .structVar x
+            | .leaves vs => .leaves (vs.map convLeaf)
+          let convCall (uc : Lean.Compiler.LCNF.UnboxScalars.CallerUnboxCall) : CallerUnboxCallCompat :=
+            let subMap := uc.virtSubtreeMap.fold (init := ({} : Std.HashMap FVarId (UnboxReturnShapeCompat × Nat)))
+              fun acc fv (sh, bIdx) => acc.insert fv (convShape sh, bIdx)
+            { callLetId := uc.callLetId
+              calleeName := uc.calleeName
+              shape := convShape uc.shape
+              virtVars := uc.virtVars
+              leafReads := uc.leafReads
+              knownShared := uc.knownShared
+              knownErased := uc.knownErased
+              optionTagLeaves := uc.optionTagLeaves
+              virtSubtreeMap := subMap
+              ctorConsumers := uc.ctorConsumers }
+          match Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? $env ($decl).name with
+          | none => (none : Option CalleeUnboxPlanCompat)
+          | some rawShape =>
+            (Lean.Compiler.LCNF.UnboxScalars.buildCalleePlan $env $decl rawShape).map fun p =>
+              let re := p.retExprs.fold (init := ({} : Std.HashMap FVarId UnboxRetExprCompat))
+                fun acc fv r => acc.insert fv (convRet r)
+              { shape := convShape p.shape
+                elidedLets := p.elidedLets
+                elidedScalarWrites := p.elidedScalarWrites
+                forwardedCalls := p.forwardedCalls
+                unboxedJpParams := p.unboxedJpParams
+                retExprs := re
+                callerCalls := p.callerCalls.map convCall }))
+      none
+  else
+    Elab.Term.elabTerm (← `(let _ := ($env, $decl); (none : Option CalleeUnboxPlanCompat))) none
 
 /-- Portable representation of `LCNF.LitValue` across Lean 4.35, `v4.38.0-lnpp.2`, and Lean 4.38+ (`LitValue.byteArray`). -/
 inductive LitValueCompat where
@@ -292,6 +527,32 @@ def isUniqueLet (d : LetDecl .impure) : Bool :=
 def isUniquenessFailed (env : Environment) (declName : Name) : Bool :=
   compat_is_uniqueness_failed env declName
 
+/-- Whether `decl` returns an `@*` unique object cell (`decl.type.isObj && decl.resultOwn == .unique`). -/
+def declHasUniqueObjResult (decl : Decl .impure) : Bool :=
+  compat_decl_has_unique_obj_result decl
+
+/-- Whether the host Lean toolchain provides `Lean.Compiler.LCNF.UnboxScalars` (`v4.38.0-lnpp.4+`). -/
+def hasUnboxScalarsSupport : Bool :=
+  compat_has_unbox_scalars
+
+/-- Whether `compiler.unboxScalars` is enabled in `opts`. -/
+def isUnboxScalarsEnabled (opts : Options) : Bool :=
+  compat_is_unbox_scalars_enabled opts
+
+/-- Query `unboxReturnExt` for `declName`'s unboxed scalar return shape, if any. -/
+def getUnboxReturnShapeCompat? (env : Environment) (declName : Name) : Option UnboxReturnShapeCompat :=
+  compat_get_unbox_return_shape env declName
+
+/-- Analyze non-escaping calls to `___unbox` callees inside `decl`. -/
+def analyzeCallerUnboxCallsCompat (env : Environment) (decl : Decl .impure) :
+    Array CallerUnboxCallCompat :=
+  compat_analyze_caller_unbox_calls env decl
+
+/-- Build the `CalleeUnboxPlan` for `decl` if `decl.name` is registered in `unboxReturnExt`. -/
+def buildCalleeUnboxPlanCompat? (env : Environment) (decl : Decl .impure) :
+    Option CalleeUnboxPlanCompat :=
+  compat_build_callee_unbox_plan env decl
+
 /-- Convert an `LCNF.LitValue` to portable `LitValueCompat` across Lean 4.35..4.38+. -/
 def toLitValueCompat (lv : LitValue) : LitValueCompat :=
   compat_to_lit_value lv
@@ -389,9 +650,12 @@ def mainReturnsUInt32 (env : Environment) : Bool :=
     | _ => false
   | none => false
 
-/-- Lookup the `@[extern]` C entry for `fn`, if any. -/
+/-- Lookup the `@[extern]` C entry for `fn` (preferring `@[extern_inline]` / `c_inline` over `c`/`all`), if any. -/
 def getExternCEntry? (env : Environment) (fn : Name) : Option ExternEntry :=
-  getExternAttrData? env fn |>.bind (getExternEntryFor · `c)
+  getExternAttrData? env fn |>.bind fun d =>
+    (d.entries.find? fun
+      | .adhoc b | .inline b _ | .standard b _ => b == `c_inline
+      | _ => false) <|> getExternEntryFor d `c
 
 /-- Whether `fn` has a C `@[extern]` attribute. -/
 def isExternCDecl (env : Environment) (fn : Name) : Bool :=
@@ -488,9 +752,17 @@ local elab "compat_compile_imported_decls " declNames:term:max : term => do
               Lean.Compiler.LCNF.CompilerM (Array (Lean.Compiler.LCNF.Decl outPhase)) := do
             let mut state : (pu : Lean.Compiler.LCNF.Purity) × Array (Lean.Compiler.LCNF.Decl pu) := ⟨inPhase, ds⟩
             for pass in passes do
-              let ds' ← Lean.Compiler.LCNF.withPhase pass.phase do
-                state.fst.withAssertPurity pass.phase.toPurity fun h =>
-                  pass.run (h ▸ state.snd)
+              let envBefore ← getEnv
+              let hasImportedDecl := state.snd.any fun d => (envBefore.getModuleIdxFor? d.name).isSome
+              let runAct :=
+                Lean.Compiler.LCNF.withPhase pass.phase do
+                  state.fst.withAssertPurity pass.phase.toPurity fun h =>
+                    pass.run (h ▸ state.snd)
+              let ds' ←
+                if pass.name == `unboxScalars && hasImportedDecl then
+                  withOptions (fun o => o.setBool `compiler.unboxScalars false) runAct
+                else
+                  runAct
               state := ⟨_, ds'⟩
               Lean.Compiler.LCNF.withPhase pass.phaseOut <|
                 Lean.Compiler.LCNF.checkpoint pass.name state.snd (isCheckEnabled || pass.shouldAlwaysRunCheck)
@@ -687,9 +959,17 @@ local elab "compat_compile_cached_mono_decls " monoDecls:term:max : term => do
               Lean.Compiler.LCNF.CompilerM (Array (Lean.Compiler.LCNF.Decl outPhase)) := do
             let mut state : (pu : Lean.Compiler.LCNF.Purity) × Array (Lean.Compiler.LCNF.Decl pu) := ⟨inPhase, inDecls⟩
             for pass in passes do
-              let ds' ← Lean.Compiler.LCNF.withPhase pass.phase do
-                state.fst.withAssertPurity pass.phase.toPurity fun h =>
-                  pass.run (h ▸ state.snd)
+              let envBefore ← getEnv
+              let hasImportedDecl := state.snd.any fun d => (envBefore.getModuleIdxFor? d.name).isSome
+              let runAct :=
+                Lean.Compiler.LCNF.withPhase pass.phase do
+                  state.fst.withAssertPurity pass.phase.toPurity fun h =>
+                    pass.run (h ▸ state.snd)
+              let ds' ←
+                if pass.name == `unboxScalars && hasImportedDecl then
+                  withOptions (fun o => o.setBool `compiler.unboxScalars false) runAct
+                else
+                  runAct
               state := ⟨_, ds'⟩
               Lean.Compiler.LCNF.withPhase pass.phaseOut <|
                 Lean.Compiler.LCNF.checkpoint pass.name state.snd (isCheckEnabled || pass.shouldAlwaysRunCheck)

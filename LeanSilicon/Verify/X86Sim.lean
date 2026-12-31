@@ -156,7 +156,7 @@ def runProgFlat (choiceAns : Choice → Bool) (anyAns : Nat → Nat) :
       runProgFlat choiceAns anyAns (k val) mem
     | .store _ bytes =>
       runProgFlat choiceAns anyAns (k ()) (applyBytesFlat mem bytes)
-    | .fence _ =>
+    | .fence _ | .changeTlb _ =>
       runProgFlat choiceAns anyAns (k ()) mem
     | _ => none
 

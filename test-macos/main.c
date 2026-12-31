@@ -63,6 +63,11 @@ extern uint64_t stack_huge_outargs(uint64_t x);
 extern uint64_t stack_liveness_80blocks(uint64_t x);
 extern uint64_t stack_secret_outargs(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 
+/* Zero-copy + ByteSpan + UnboxScalars (both --no-boxed Zero-C and boxed ByteSpan modules) */
+extern uint64_t zc_noboxed_suite(uint64_t buf_addr, uint64_t seed);
+extern void *initialize_ZeroCopyBoxedTest(uint8_t builtin);
+extern uint64_t zc_bytespan_boxed_suite(uint64_t seed);
+
 /* Float / Float32 / FloatArray module emitted natively by lean-silicon ARM64 backend */
 extern void *initialize_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures(uint8_t builtin);
 extern double lp_lean_x2dsilicon_LeanSilicon_Test_FloatFixtures_f64Arith(double a, double b, double c);
@@ -249,6 +254,19 @@ int main(void) {
     stack_secret_outargs(0x1111222233334444ULL, 0x5555666677778888ULL,
                          0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL),
     0x1111222233334444ULL ^ 0x9999AAAABBBBCCCCULL);
+
+  /* 5. Zero-Copy Systems & UnboxScalars (Volatile, MutByteSlice LE/BE, @* DmaBuf, ByteSpan, UnboxScalars) */
+  printf("--- Zero-Copy Systems & UnboxScalars (--no-boxed Zero-C + ByteSpan) ---\n");
+  {
+    uint8_t zc_buf[128] __attribute__((aligned(16)));
+    for (size_t i = 0; i < sizeof(zc_buf); i++) zc_buf[i] = 0xCCu;
+    check_eq("zc_noboxed_suite", zc_noboxed_suite((uint64_t)(uintptr_t)zc_buf, 0ULL), 0x5A435F4F4B5F3234ULL);
+    check_eq("zc_buf[24..27] zeroRange", *(const uint32_t *)(zc_buf + 24), 0ULL);
+    void *init_zc = initialize_ZeroCopyBoxedTest(1);
+    check_eq("initialize_ZeroCopyBoxedTest.tag", ((const uint8_t *)init_zc)[7], 0ULL);
+    rt_dec(init_zc);
+    check_eq("zc_bytespan_boxed_suite(7)", zc_bytespan_boxed_suite(7ULL), 0x425350414E5F4F4BULL);
+  }
 
   if (failures == 0) {
     printf("=== ALL APPLE SILICON ARM64 + REAL libleanshared.dylib TESTS PASSED ===\n");

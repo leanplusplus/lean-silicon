@@ -67,6 +67,9 @@ extern uint64_t lean_rt_total_allocs(void);
 extern uint64_t lean_rt_total_frees(void);
 extern void lean_rt_dec(void *o);
 
+/* Zero-C `--no-boxed` cross-module zero-copy + UnboxScalars suite (0 lean_* runtime calls) */
+extern uint64_t zc_noboxed_suite(uint64_t buf_addr, uint64_t seed);
+
 static int fail_count = 0;
 
 static void check_eq(const char *name, uint64_t got, uint64_t expected) {
@@ -210,6 +213,18 @@ int qemu_test_main(void) {
   serial_puts(" total_frees=");
   serial_puthex(lean_rt_total_frees());
   serial_puts("\n");
+
+  /* 7. Zero-C `--no-boxed` cross-module Volatile + MutByteSlice + @* DmaBuf + ByteSpan + UnboxScalars */
+  serial_puts("--- Zero-C --no-boxed Cross-Module Zero-Copy & UnboxScalars ---\n");
+  {
+    static uint8_t zc_buf[128] __attribute__((aligned(16)));
+    for (size_t i = 0; i < sizeof(zc_buf); i++) zc_buf[i] = 0xCCu;
+    uint64_t allocs_before = lean_rt_total_allocs();
+    uint64_t zc_got = zc_noboxed_suite((uint64_t)(uintptr_t)zc_buf, 0ULL);
+    check_eq("zc_noboxed_suite", zc_got, 0x5A435F4F4B5F3234ULL);
+    check_eq("zc_noboxed_suite(0_heap_allocs)", lean_rt_total_allocs() - allocs_before, 0ULL);
+    check_eq("zc_buf[24..27] zeroRange", *(const uint32_t *)(zc_buf + 24), 0ULL);
+  }
 
   if (fail_count == 0) {
     serial_puts("=== ALL QEMU x86-64 TESTS PASSED ===\n");

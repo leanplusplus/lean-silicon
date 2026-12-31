@@ -186,6 +186,10 @@ private structure Frame where
   fpSpillDisp : Nat → Int
   /-- Byte offset `off` such that user stack slot `id` starts at `[rbp + off]`. -/
   userSlotDisp : Array (Nat × Int)
+  /-- Optional `[rbp + off]` slot saving hidden SysV `%rdi` `sret` pointer when `sizeBytes > 16`. -/
+  sretSaveDisp? : Option Int := none
+  /-- Per-call-site `[rbp + off]` buffers `(blockId, instrIdx, disp)` for `ValTy.cStructRet` calls. -/
+  structCallRetDisps : Array (Nat × Nat × Int) := #[]
 
 private def Frame.isFp (fr : Frame) (v : VReg) : Bool :=
   fr.fpVRegs.getD v false
@@ -209,12 +213,29 @@ private def computeFrame (fn : Func) (alloc fpAlloc : AllocResult) (fpVRegs : Ar
     let a := max slot.align 8
     cursor := alignUp (cursor + sz) a
     userDisps := userDisps.push (slot.id, -(Int.ofNat cursor))
-  let mut intParamCount : Nat := 0
+  let mut sretSaveDisp? : Option Int := none
+  if let .cStructRet sz _ _ _ _ := fn.retTy then
+    if sz > 16 then
+      cursor := alignUp (cursor + 8) 8
+      sretSaveDisp? := some (-(Int.ofNat cursor))
+  let mut structCallRetDisps : Array (Nat × Nat × Int) := #[]
+  for b in fn.blocks do
+    for ii in [0 : b.instrs.size] do
+      let structRetSz? : Option Nat := match b.instrs[ii]! with
+        | .call _ _ _ _ (.cStructRet sz _ _ _ _) => some sz
+        | .callIndirect _ _ _ _ (.cStructRet sz _ _ _ _) => some sz
+        | _ => none
+      if let some sz := structRetSz? then
+        let slotSz := alignUp (max sz 16) 8
+        cursor := alignUp (cursor + slotSz) 8
+        structCallRetDisps := structCallRetDisps.push (b.id, ii, -(Int.ofNat cursor))
+  let mut intParamCount : Nat := if sretSaveDisp?.isSome then 1 else 0
   let mut fpParamCount : Nat := 0
   for pi in [0 : fn.params.size] do
     if (fn.paramTy pi).isFloat then fpParamCount := fpParamCount + 1
     else intParamCount := intParamCount + 1
   let needFrame := hasCalls || k > 0 || gprSpills > 0 || fpSpills > 0 || !fn.stackSlots.isEmpty ||
+    sretSaveDisp?.isSome || !structCallRetDisps.isEmpty ||
     intParamCount > 6 || fpParamCount > 8
   -- Keep `(8 * k + localBytes) % 16 == 0` so `rsp` stays 16-byte aligned after `push rbp` + callee saves
   let paddedTotal := alignUp cursor 16
@@ -229,6 +250,8 @@ private def computeFrame (fn : Func) (alloc fpAlloc : AllocResult) (fpVRegs : Ar
     spillDisp := fun s => -(Int.ofNat (8 * (k + s + 1)))
     fpSpillDisp := fun s => -(Int.ofNat (8 * (k + gprSpills + s + 1)))
     userSlotDisp := userDisps
+    sretSaveDisp?
+    structCallRetDisps
   }
 
 /-- Physical location used during GPR parallel-move resolution. -/
@@ -382,10 +405,15 @@ private def Frame.slotDispOf (fr : Frame) (slotId : Nat) : Int :=
     | some (_, disp) => disp
     | none => fr.spillDisp 0
 
+private def Frame.structCallDispOf (fr : Frame) (bid ii : Nat) : Int :=
+  match fr.structCallRetDisps.find? (fun e => e.1 == bid && e.2.1 == ii) with
+  | some (_, _, disp) => disp
+  | none => fr.spillDisp 0
+
 private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
     (roStrings : Array (String × String)) (nextAux : Nat)
     (fastOpt : Bool := false) (blkConsts : Std.HashMap VReg UInt64 := {})
-    (isSecret : Bool := false) :
+    (isSecret : Bool := false) (bid : Nat := 0) (ii : Nat := 0) :
     Array MItem × Array (String × String) × Nat := Id.run do
   let mut out : Array MItem := #[]
   let mut strs := roStrings
@@ -764,6 +792,13 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
       | .trunc .w16 => out := out.push (.instr (.move (.extend .unsigned .b64 scratch0 .b16 (.reg (.low scratch0)))))
       | .trunc .w32 | .trunc .f32 => out := out.push (.instr (movRR32 scratch0 scratch0))
       | .trunc .w64 | .trunc .f64 => pure ()
+      | .bswap16 =>
+        out := out.push (.instr (.move (.bswap .b32 scratch0)))
+        out := out.push (.instr (.shift (.shift .shr .b32 (.inPlace (.reg (.low scratch0))) (.imm 16#8) .set)))
+      | .bswap32 =>
+        out := out.push (.instr (.move (.bswap .b32 scratch0)))
+      | .bswap64 =>
+        out := out.push (.instr (.move (.bswap .b64 scratch0)))
       | _ => pure ()
       out := out ++ storePhys scratch0 (physOfVReg fr dst)
   | .select dst cond ifTrue ifFalse =>
@@ -833,10 +868,12 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
     out := out.push (.leaSym scratch0 sym)
     out := out ++ storePhys scratch0 (physOfVReg fr dst)
   | .call dst sym args argTys retTy =>
+    let hasHiddenSret : Bool := match retTy with | .cStructRet sz _ _ _ _ => decide (sz > 16) | _ => false
+    let retDisp := fr.structCallDispOf bid ii
     let mut gprMoves : Array (PhysLoc × PhysLoc) := #[]
     let mut fpMoves : Array (FpPhysLoc × FpPhysLoc) := #[]
     let mut overflow : Array (VReg × Bool) := #[]
-    let mut intIdx : Nat := 0
+    let mut intIdx : Nat := if hasHiddenSret then 1 else 0
     let mut fpIdx : Nat := 0
     for i in [0 : args.size] do
       let a := args[i]!
@@ -867,6 +904,8 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
       out := out.push (.instr (push64 scratch0))
     out := out ++ emitParallelMoves gprMoves scratch0
     out := out ++ emitFpParallelMoves fpMoves fpScratch0
+    if hasHiddenSret then
+      out := out.push (.instr (.move (.lea .b64 .rdi (memBaseDisp .rbp retDisp))))
     if fpIdx > 0 then
       out := out ++ movRI64 scratch0 (UInt64.ofNat fpIdx)
     out := out.push (.callSym sym)
@@ -877,15 +916,34 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
           out := out.push (.instr (storeMem .w64 .rsp (Int.ofNat (8 * i)) scratch1))
       out := out.push (.instr (aluRI64 .add .rsp (Int.ofNat pushBytes)))
     if let some d := dst then
-      if retTy.isFloat then
-        out := out ++ storeFpPhys 0#5 (fpPhysOfVReg fr d)
-      else
-        out := out ++ storePhys scratch0 (physOfVReg fr d)
+      match retTy with
+      | .cStructRet sz _ _ eb0Sse eb1Sse =>
+        out := out.push (.instr (.move (.lea .b64 scratch1 (memBaseDisp .rbp retDisp))))
+        if sz <= 16 then
+          if eb0Sse then
+            out := out.push (.instr (storeXmm (sz == 4) scratch1 0 0#5))
+          else
+            out := out.push (.instr (storeMem .w64 scratch1 0 .rax))
+          if sz > 8 then
+            let sse1 : X86VReg := if eb0Sse then 1#5 else 0#5
+            let gpr1 : X86Gpr := if eb0Sse then .rax else .rdx
+            if eb1Sse then
+              out := out.push (.instr (storeXmm (sz - 8 == 4) scratch1 8 sse1))
+            else
+              out := out.push (.instr (storeMem .w64 scratch1 8 gpr1))
+        out := out ++ storePhys scratch1 (physOfVReg fr d)
+      | _ =>
+        if retTy.isFloat then
+          out := out ++ storeFpPhys 0#5 (fpPhysOfVReg fr d)
+        else
+          out := out ++ storePhys scratch0 (physOfVReg fr d)
   | .callIndirect dst fnPtr args argTys retTy =>
+    let hasHiddenSret : Bool := match retTy with | .cStructRet sz _ _ _ _ => decide (sz > 16) | _ => false
+    let retDisp := fr.structCallDispOf bid ii
     let mut gprMoves : Array (PhysLoc × PhysLoc) := #[]
     let mut fpMoves : Array (FpPhysLoc × FpPhysLoc) := #[]
     let mut overflow : Array (VReg × Bool) := #[]
-    let mut intIdx : Nat := 0
+    let mut intIdx : Nat := if hasHiddenSret then 1 else 0
     let mut fpIdx : Nat := 0
     for i in [0 : args.size] do
       let a := args[i]!
@@ -919,15 +977,34 @@ private def lowerInstr (fr : Frame) (fnName : String) (ins : Instr)
       out := out.push (.instr (push64 scratch0))
     out := out ++ emitParallelMoves gprMoves scratch0
     out := out ++ emitFpParallelMoves fpMoves fpScratch0
+    if hasHiddenSret then
+      out := out.push (.instr (.move (.lea .b64 .rdi (memBaseDisp .rbp retDisp))))
     let fnPtrOff := Int.ofNat (padBytes + 8 * overflow.size)
     out := out.push (.instr (loadMem .w64 scratch0 .rsp fnPtrOff))
     out := out.push (.instr (.branch (.callIndirect .tracked .b64 (.reg (.low scratch0)))))
     out := out.push (.instr (aluRI64 .add .rsp (Int.ofNat (padBytes + 8 * overflow.size + saveSlot))))
     if let some d := dst then
-      if retTy.isFloat then
-        out := out ++ storeFpPhys 0#5 (fpPhysOfVReg fr d)
-      else
-        out := out ++ storePhys scratch0 (physOfVReg fr d)
+      match retTy with
+      | .cStructRet sz _ _ eb0Sse eb1Sse =>
+        out := out.push (.instr (.move (.lea .b64 scratch1 (memBaseDisp .rbp retDisp))))
+        if sz <= 16 then
+          if eb0Sse then
+            out := out.push (.instr (storeXmm (sz == 4) scratch1 0 0#5))
+          else
+            out := out.push (.instr (storeMem .w64 scratch1 0 .rax))
+          if sz > 8 then
+            let sse1 : X86VReg := if eb0Sse then 1#5 else 0#5
+            let gpr1 : X86Gpr := if eb0Sse then .rax else .rdx
+            if eb1Sse then
+              out := out.push (.instr (storeXmm (sz - 8 == 4) scratch1 8 sse1))
+            else
+              out := out.push (.instr (storeMem .w64 scratch1 8 gpr1))
+        out := out ++ storePhys scratch1 (physOfVReg fr d)
+      | _ =>
+        if retTy.isFloat then
+          out := out ++ storeFpPhys 0#5 (fpPhysOfVReg fr d)
+        else
+          out := out ++ storePhys scratch0 (physOfVReg fr d)
   | .memZero addr bytes baseOff =>
     out := out ++ loadPhys scratch1 (physOfVReg fr addr)
     out := out.push (.instr (xorRR64 scratch0 scratch0))
@@ -1033,9 +1110,11 @@ def lowerFunc (fn : Func) : LoweredFunc := Id.run do
 
   -- Move incoming ABI argument registers (GPR 0..5, XMM 0..7) and stack args (`[rbp + 16 + 8*k]`)
   -- to allocated parameter locations simultaneously.
+  if let some sretDisp := fr.sretSaveDisp? then
+    out := out.push (.instr (storeMem .w64 .rbp sretDisp .rdi))
   let mut gprParamMoves : Array (PhysLoc × PhysLoc) := #[]
   let mut fpParamMoves : Array (FpPhysLoc × FpPhysLoc) := #[]
-  let mut intIdx : Nat := 0
+  let mut intIdx : Nat := if fr.sretSaveDisp?.isSome then 1 else 0
   let mut fpIdx : Nat := 0
   let mut stackIdx : Nat := 0
   for i in [0 : fn.params.size] do
@@ -1083,7 +1162,7 @@ def lowerFunc (fn : Func) : LoweredFunc := Id.run do
     let mut blkConsts : Std.HashMap VReg UInt64 := {}
     for ii in [0 : insLimit] do
       let ins := b.instrs[ii]!
-      let (insItems, strs', aux') := lowerInstr fr fn.symbol ins strs nextAuxLabel fastOpt blkConsts fn.secret
+      let (insItems, strs', aux') := lowerInstr fr fn.symbol ins strs nextAuxLabel fastOpt blkConsts fn.secret b.id ii
       out := out ++ insItems
       strs := strs'
       nextAuxLabel := aux'
@@ -1099,10 +1178,46 @@ def lowerFunc (fn : Func) : LoweredFunc := Id.run do
       out := out.push (.instr (xorRR64 scratch0 scratch0))
       out := out ++ emitEpilogue fr fn
     | .ret (some v) =>
-      if fn.retTy.isFloat || fr.isFp v then
-        out := out ++ loadFpPhys 0#5 (fpPhysOfVReg fr v)
-      else
-        out := out ++ loadPhys scratch0 (physOfVReg fr v)
+      match fn.retTy with
+      | .cStructRet sz _ _ eb0Sse eb1Sse =>
+        out := out ++ loadPhys scratch1 (physOfVReg fr v)
+        if sz > 16 then
+          let sretDisp := fr.sretSaveDisp?.getD (fr.spillDisp 0)
+          out := out.push (.instr (loadMem .w64 scratch2 .rbp sretDisp))
+          let mut off : Nat := 0
+          while off + 8 <= sz do
+            out := out.push (.instr (loadMem .w64 scratch0 scratch1 (Int.ofNat off)))
+            out := out.push (.instr (storeMem .w64 scratch2 (Int.ofNat off) scratch0))
+            off := off + 8
+          if off + 4 <= sz then
+            out := out.push (.instr (loadMem .w32 scratch0 scratch1 (Int.ofNat off)))
+            out := out.push (.instr (storeMem .w32 scratch2 (Int.ofNat off) scratch0))
+            off := off + 4
+          if off + 2 <= sz then
+            out := out.push (.instr (loadMem .w16 scratch0 scratch1 (Int.ofNat off)))
+            out := out.push (.instr (storeMem .w16 scratch2 (Int.ofNat off) scratch0))
+            off := off + 2
+          if off < sz then
+            out := out.push (.instr (loadMem .w8 scratch0 scratch1 (Int.ofNat off)))
+            out := out.push (.instr (storeMem .w8 scratch2 (Int.ofNat off) scratch0))
+          out := out.push (.instr (movRR64 .rax scratch2))
+        else
+          if eb0Sse then
+            out := out.push (.instr (loadXmm (sz == 4) 0#5 scratch1 0))
+          else
+            out := out.push (.instr (loadMem .w64 .rax scratch1 0))
+          if sz > 8 then
+            let sse1 : X86VReg := if eb0Sse then 1#5 else 0#5
+            let gpr1 : X86Gpr := if eb0Sse then .rax else .rdx
+            if eb1Sse then
+              out := out.push (.instr (loadXmm (sz - 8 == 4) sse1 scratch1 8))
+            else
+              out := out.push (.instr (loadMem .w64 gpr1 scratch1 8))
+      | _ =>
+        if fn.retTy.isFloat || fr.isFp v then
+          out := out ++ loadFpPhys 0#5 (fpPhysOfVReg fr v)
+        else
+          out := out ++ loadPhys scratch0 (physOfVReg fr v)
       out := out ++ emitEpilogue fr fn
     | .jmp target args =>
       out := out ++ emitEdgeArgs fr (blockParams target) args

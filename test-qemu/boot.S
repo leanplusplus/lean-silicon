@@ -74,6 +74,15 @@ _start64:
     andq $-16, %rsp
     xorq %rbp, %rbp
 
+    /* Enable SSE/SSE2 (CR0.EM=0, CR0.MP=1; CR4.OSFXSR=1, CR4.OSXMMEXCPT=1) for Float/CGRect */
+    movq %cr0, %rax
+    andq $~(1 << 2), %rax
+    orq  $(1 << 1), %rax
+    movq %rax, %cr0
+    movq %cr4, %rax
+    orq  $((1 << 9) | (1 << 10)), %rax
+    movq %rax, %cr4
+
     call qemu_test_main
 
     /* Report exit status via QEMU isa-debug-exit at port 0xf4:

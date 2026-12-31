@@ -638,7 +638,14 @@ partial def callAddrOnArm64 (se : ArmSimEnv) (entryAddr : UInt64) (args : Array 
             vregs := vregs.set! 0 fv
             pure (fv, se2, st1)
         | s =>
-          if s.startsWith "lean_apply_" then
+          if s.startsWith "initialize_Init" || s.startsWith "runtime_initialize_Init" || s.startsWith "meta_initialize_Init" then
+            let (p, se1) := simAlloc curSe 16
+            let m := fmWriteU32LE se1.mem p 1
+            let m := m.insert (p + 6) 1
+            let m := m.insert (p + 7) 0
+            let m := fmWriteU64LE m (p + 8) 1
+            pure (p, { se1 with mem := m }, 0)
+          else if s.startsWith "lean_apply_" then
             let suffix := s.drop 11
             let k := suffix.toNat?.getD 0
             if k == 0 then throw s!"unsupported closure apply stub: {s}"

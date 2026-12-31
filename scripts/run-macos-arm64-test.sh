@@ -24,6 +24,9 @@ for sfx in "" _v80; do
     "$ROOT/build/lean_silicon_float_arm64$sfx.o" \
     "$ROOT/build/lean_silicon_bytearray_le_arm64$sfx.o" \
     "$ROOT/build/lean_silicon_stack_audit_arm64$sfx.o" \
+    "$ROOT/build/lean_silicon_zerocopy_prod_arm64$sfx.o" \
+    "$ROOT/build/lean_silicon_zerocopy_cons_arm64$sfx.o" \
+    "$ROOT/build/lean_silicon_zerocopy_boxed_arm64$sfx.o" \
     -L"$LEAN_LIB" -lleanshared -Wl,-rpath,"$LEAN_LIB" \
     -o "$OUT/silicon-macos-test$sfx"
 
