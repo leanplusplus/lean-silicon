@@ -74,10 +74,18 @@ uint64_t lean_rt_total_allocs(void) { return rt_total_allocs; }
 uint64_t lean_rt_total_frees(void) { return rt_total_frees; }
 
 static void rt_trap(void) {
+#if defined(__aarch64__)
+  static uint64_t args[2] = { 0x20026ULL, 99ULL };
+  register uint64_t x0 __asm__("x0") = 0x18ULL;
+  register uint64_t x1 __asm__("x1") = (uint64_t)(uintptr_t)args;
+  __asm__ volatile ("hlt #0xf000" : : "r"(x0), "r"(x1) : "memory");
+  for (;;) { __asm__ volatile ("wfi"); }
+#else
   /* Exit QEMU immediately with non-zero failure status (rc = 99) */
   uint32_t val = 99 + 16;
   __asm__ volatile ("outl %0, %1" : : "a"(val), "Nd"((uint16_t)0xf4));
   for (;;) { __asm__ volatile ("hlt"); }
+#endif
 }
 
 static void rt_bzero(void *dst, size_t n) {

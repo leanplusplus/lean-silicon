@@ -15,10 +15,19 @@ inductive ValTy where
       (`count = 2` for `CGPoint`/`CGSize`, `count = 4` for `CGRect`/`UIEdgeInsets`),
       represented in LowIR as a GPR pointer to `count * 8` bytes of `f64`s. -/
   | hfaF64 (count : Nat)
+  /-- C99 unboxed scalar struct return (`_lean_ur_*`, `sizeBytes` bytes, align <= 8):
+      - `hfaKind = 1`: AAPCS64 HFA of `hfaCount` (`1..4`) `f32` lanes (`s0..s3`)
+      - `hfaKind = 2`: AAPCS64 HFA of `hfaCount` (`1..4`) `f64` lanes (`d0..d3`)
+      - `hfaKind = 0`: non-HFA composite (`x0`/`x1` if `sizeBytes <= 16`, `x8` indirect on ARM64 if `> 16`)
+      - `eb0Sse`, `eb1Sse`: SysV AMD64 eightbyte SSE classification when `sizeBytes <= 16`
+        (`%rdi` hidden `sret` + `%rax = %rdi` on x86-64 when `sizeBytes > 16`).
+      Represented in LowIR as a GPR pointer VReg to `sizeBytes` bytes of struct memory. -/
+  | cStructRet (sizeBytes : Nat) (hfaKind : UInt8) (hfaCount : Nat)
+      (eb0Sse : Bool) (eb1Sse : Bool)
   deriving DecidableEq, Repr, Inhabited, BEq
 
 def ValTy.isFloat : ValTy → Bool
-  | .int | .hfaF64 _ => false
+  | .int | .hfaF64 _ | .cStructRet .. => false
   | .f64 | .f32 => true
 
 def ValTy.hfaCount : ValTy → Nat
@@ -88,6 +97,9 @@ inductive UnOp where
   | zext (fromW : Width)
   | sext (fromW : Width)
   | trunc (toW : Width)
+  | bswap16
+  | bswap32
+  | bswap64
   | fneg64 | fabs64 | fsqrt64
   | fneg32 | fabs32 | fsqrt32
   | f64ToF32 | f32ToF64

@@ -61,8 +61,22 @@ private structure LowerState where
   nonUniqueFVars : FVarIdSet := {}
   /-- `FVarId`s statically proven unique (`@*`) and never `inc`'d/shared in this function. -/
   uniqueFVars : Array FVarId := #[]
-  /-- Map join point `FVarId` -> `(blockId, paramVRegs)`. -/
-  jpMap : Array (FVarId × BlockId × Array VReg) := #[]
+  /-- Map join point `FVarId` -> `(blockId, declParams, paramVRegs)`. -/
+  jpMap : Array (FVarId × BlockId × Array (Param .impure) × Array VReg) := #[]
+  /-- Active callee unboxed-return lowering plan when emitting `<sym>___unbox`. -/
+  unboxCalleePlan? : Option LeanCompat.CalleeUnboxPlanCompat := none
+  /-- Caller call sites lowered directly to `<callee>___unbox`. -/
+  unboxByCallId : Std.HashMap FVarId LeanCompat.CallerUnboxCallCompat := {}
+  /-- Virtual `FVarId`s (`callLetId` and intermediate `oproj`s) whose defs & RC ops are elided. -/
+  unboxVirtVars : FVarIdSet := {}
+  /-- Leaf-reading `LetDecl.fvarId`s (`unbox`, `sproj`, `uproj`) mapped to `(callLetId, leafIdx)`. -/
+  unboxLeafReads : Std.HashMap FVarId (FVarId × Nat) := {}
+  /-- `isShared` let vars and `jp` params statically folded to `Bool.true` (`1`, never reuse). -/
+  unboxKnownShared : FVarIdSet := {}
+  /-- Dead `resetjp` token params receiving `.erased` on all reachable paths (elide `del`). -/
+  unboxKnownErased : FVarIdSet := {}
+  /-- Virtual `.optionShape` vars mapped to `(callLetId, tagLeafIdx)` for `cases` tag inspection. -/
+  unboxOptionTags : Std.HashMap FVarId (FVarId × Nat) := {}
   stackSlots : Array StackSlot := #[]
   blocks : Array Block := #[]
 
@@ -241,10 +255,10 @@ private def argIsUnique (a : Arg .impure) : LowerM Bool := do
   | .fvar fv => isUniqueFVar fv
   | _ => return false
 
-private def lookupJp (fv : FVarId) : LowerM (BlockId × Array VReg) := do
+private def lookupJp (fv : FVarId) : LowerM (BlockId × Array (Param .impure) × Array VReg) := do
   let st ← get
   match st.jpMap.reverse.find? (·.1 == fv) with
-  | some (_, bid, ps) => return (bid, ps)
+  | some (_, bid, declPs, ps) => return (bid, declPs, ps)
   | none => throw s!"unbound join point {fv.name}"
 
 private def argToVReg (a : Arg .impure) : LowerM VReg := do
@@ -272,6 +286,132 @@ private def isHeapBoxedScalarType (e : Expr) : Bool :=
   e == ImpureType.float || e == ImpureType.float32 ||
   e == .const `UInt64 [] || e == .const `USize [] ||
   e == .const `Float [] || e == .const `Float32 []
+
+/-! ## `UnboxScalars` (`_lean_ur_*`) C99 Struct Layout & Pack/Unpack Helpers -/
+
+private structure UnboxStructLayout where
+  widths : Array Width
+  offsets : Array Int32
+  totalSize : Nat
+  slotSize : Nat
+  retValTy : ValTy
+
+private def widthOfUnboxScalarTy : LeanCompat.UnboxScalarTyCompat → Width
+  | .uint8   => .w8
+  | .uint16  => .w16
+  | .uint32  => .w32
+  | .uint64  => .w64
+  | .usize   => .w64
+  | .float   => .f64
+  | .float32 => .f32
+
+private def isHeapBoxedUnboxScalar : LeanCompat.UnboxScalarTyCompat → Bool
+  | .uint64 | .usize | .float | .float32 => true
+  | .uint8  | .uint16 | .uint32 => false
+
+private def alignUpNat (n a : Nat) : Nat :=
+  if a <= 1 then n else ((n + a - 1) / a) * a
+
+private def computeUnboxStructLayout (shape : LeanCompat.UnboxReturnShapeCompat) : UnboxStructLayout := Id.run do
+  let leaves := shape.flatten
+  let mut widths : Array Width := Array.mkEmpty leaves.size
+  let mut natOffs : Array Nat := Array.mkEmpty leaves.size
+  let mut offsets : Array Int32 := Array.mkEmpty leaves.size
+  let mut cursor : Nat := 0
+  let mut maxAlign : Nat := 1
+  for ty in leaves do
+    let w := widthOfUnboxScalarTy ty
+    let sz := w.bytes
+    let off := alignUpNat cursor sz
+    widths := widths.push w
+    natOffs := natOffs.push off
+    offsets := offsets.push (Int32.ofInt (Int.ofNat off))
+    cursor := off + sz
+    maxAlign := max maxAlign sz
+  let totalSize := alignUpNat cursor maxAlign
+  let slotSize := alignUpNat (max totalSize 16) 8
+  let (hfaKind, hfaCount) : UInt8 × Nat :=
+    if 1 <= leaves.size && leaves.size <= 4 then
+      if leaves.all (· == .float) then (2, leaves.size)
+      else if leaves.all (· == .float32) then (1, leaves.size)
+      else (0, 0)
+    else (0, 0)
+  let mut eb0HasField := false
+  let mut eb0AllFp := true
+  let mut eb1HasField := false
+  let mut eb1AllFp := true
+  for h : i in 0...leaves.size do
+    let off := natOffs[i]!
+    let isFp := leaves[i].isFloat
+    if off < 8 then
+      eb0HasField := true
+      if !isFp then eb0AllFp := false
+    else if off < 16 then
+      eb1HasField := true
+      if !isFp then eb1AllFp := false
+  let eb0Sse := eb0HasField && eb0AllFp
+  let eb1Sse := eb1HasField && eb1AllFp
+  return {
+    widths
+    offsets
+    totalSize
+    slotSize
+    retValTy := .cStructRet totalSize hfaKind hfaCount eb0Sse eb1Sse
+  }
+
+private partial def exprMentionsSecretType (env : Environment) : Expr → Bool
+  | .const c _ =>
+    match env.find? c with
+    | some (.inductInfo iv) => iv.ctors.any (LeanCompat.isSecretCtor env)
+    | _ => LeanCompat.isSecretCtor env c
+  | .app f a => exprMentionsSecretType env f || exprMentionsSecretType env a
+  | .forallE _ d b _ | .lam _ d b _ => exprMentionsSecretType env d || exprMentionsSecretType env b
+  | .letE _ t v b _ =>
+    exprMentionsSecretType env t || exprMentionsSecretType env v || exprMentionsSecretType env b
+  | .mdata _ e | .proj _ _ e => exprMentionsSecretType env e
+  | _ => false
+
+private def declReturnsSecretType (env : Environment) (declName : Name) : Bool :=
+  let baseName :=
+    match declName with
+    | .str p "_redArg" => p
+    | _ => declName
+  let checkOne (n : Name) : Bool :=
+    match env.find? n with
+    | some ci => exprMentionsSecretType env ci.type.getForallBody
+    | none => false
+  checkOne declName || (baseName != declName && checkOne baseName)
+
+private def isSafeUnboxCallee (env : Environment) (calleeName : Name) : Bool :=
+  !isBoxedName calleeName &&
+  !LeanCompat.isSecretDecl env calleeName &&
+  !LeanCompat.isSecretFnForManifest env calleeName &&
+  (LeanCompat.getSecretScrubBytes? env calleeName).isNone &&
+  !declReturnsSecretType env calleeName
+
+private def canDeclUseUnboxScalars (env : Environment) (opts : Options)
+    (decl : Decl .impure) : Bool :=
+  LeanCompat.isUnboxScalarsEnabled opts &&
+  isSafeUnboxCallee env decl.name
+
+private def splitBoolCasesImpure (cs : Cases .impure) : Option (Code .impure × Code .impure) :=
+  if h : cs.alts.size = 2 then
+    match cs.alts[0], cs.alts[1] with
+    | .ctorAlt info0 c0 _, .ctorAlt info1 c1 _ =>
+      if info0.cidx == 0 && info1.cidx == 1 then some (c0, c1)
+      else if info0.cidx == 1 && info1.cidx == 0 then some (c1, c0)
+      else none
+    | .ctorAlt info0 c0 _, .default c1 =>
+      if info0.cidx == 0 then some (c0, c1)
+      else if info0.cidx == 1 then some (c1, c0)
+      else none
+    | .default c0, .ctorAlt info1 c1 _ =>
+      if info1.cidx == 0 then some (c1, c0)
+      else if info1.cidx == 1 then some (c0, c1)
+      else none
+    | _, _ => none
+  else
+    none
 
 /-! ## Lean Runtime Inline Helpers (Exact `lean.h` 64-bit ABI) -/
 
@@ -404,6 +544,177 @@ private def emitDel (o : VReg) : LowerM Unit := do
   let isPtr ← emitBin .eq isScal zeroV
   emitIfDo isPtr true do
     pushInstr (.call none "lean_free_object" #[o])
+
+/-- Pack an unboxed C struct at `structPtr` (`layout`) into a boxed `lean_object*` matching `shape`
+    (used ONLY inside thin exported `<sym>` ABI wrappers). -/
+private partial def emitUnboxPackAlloc (layout : UnboxStructLayout)
+    (sub : LeanCompat.UnboxReturnShapeCompat) (structPtr : VReg) (leafIdx : Nat) :
+    LowerM (VReg × Nat) := do
+  match sub with
+  | .unitVal =>
+    return (← emitConst 1, leafIdx)
+  | .boxedScalar ty =>
+    let w := layout.widths[leafIdx]!
+    let off := layout.offsets[leafIdx]!
+    let val ← emitLoad w structPtr off
+    if isHeapBoxedUnboxScalar ty then
+      let scalarSz := if w == .f32 then 4 else 8
+      let obj ← emitAllocHeapCtor 0 0 scalarSz
+      pushInstr (.store w obj 8 val)
+      return (obj, leafIdx + 1)
+    else
+      let boxed ← emitBoxTagged val
+      return (boxed, leafIdx + 1)
+  | .scalarCtor cidx numUsize ssize slots =>
+    let obj ← emitAllocHeapCtor cidx 0 (8 * numUsize + ssize)
+    let mut k := leafIdx
+    for slot in slots do
+      let w := layout.widths[k]!
+      let val ← emitLoad w structPtr layout.offsets[k]!
+      let dstOff : Nat :=
+        if slot.isUsize then 8 + 8 * slot.wordIdx
+        else 8 + 8 * slot.wordIdx + slot.byteOffset
+      pushInstr (.store (if slot.isUsize then .w64 else w) obj (Int32.ofInt (Int.ofNat dstOff)) val)
+      k := k + 1
+    return (obj, k)
+  | .objCtor cidx fields =>
+    let mut k := leafIdx
+    let mut children : Array VReg := Array.mkEmpty fields.size
+    for f in fields do
+      let (ch, k') ← emitUnboxPackAlloc layout f structPtr k
+      children := children.push ch
+      k := k'
+    let obj ← emitAllocHeapCtor cidx fields.size 0
+    for h : i in 0...children.size do
+      pushInstr (.store .w64 obj (Int32.ofInt (Int.ofNat (8 + 8 * i))) children[i])
+    return (obj, k)
+  | .optionShape inner =>
+    let tag ← emitLoad .w8 structPtr layout.offsets[leafIdx]!
+    let zeroV ← emitConst 0
+    let isSome ← emitBin .ne tag zeroV
+    let res ← emitIfThenElse isSome true
+      (do
+        let (innerObj, _) ← emitUnboxPackAlloc layout inner structPtr (leafIdx + 1)
+        let optObj ← emitAllocHeapCtor 1 1 0
+        pushInstr (.store .w64 optObj 8 innerObj)
+        return optObj)
+      (emitConst 1)
+    return (res, leafIdx + 1 + inner.leafCount)
+
+/-- Zero-allocation unpack of an owned/borrowed `lean_object*` `srcObj` of known `sub` into
+    consecutive fields of `dstStructPtr` starting at `leafIdx`. -/
+private partial def emitUnboxUnpackObj (layout : UnboxStructLayout)
+    (sub : LeanCompat.UnboxReturnShapeCompat) (srcObj dstStructPtr : VReg)
+    (leafIdx : Nat) (owned : Bool) : LowerM Nat := do
+  match sub with
+  | .unitVal =>
+    return leafIdx
+  | .boxedScalar ty =>
+    let w := layout.widths[leafIdx]!
+    let dstOff := layout.offsets[leafIdx]!
+    if isHeapBoxedUnboxScalar ty then
+      let val ← emitLoad w srcObj 8
+      pushInstr (.store w dstStructPtr dstOff val)
+      if owned then emitDec srcObj false
+    else
+      let unb ← emitUnboxTagged srcObj
+      pushInstr (.store w dstStructPtr dstOff unb)
+    return leafIdx + 1
+  | .scalarCtor _ _ _ slots =>
+    let mut k := leafIdx
+    for slot in slots do
+      let w := layout.widths[k]!
+      let srcOff : Nat :=
+        if slot.isUsize then 8 + 8 * slot.wordIdx
+        else 8 + 8 * slot.wordIdx + slot.byteOffset
+      let val ← emitLoad (if slot.isUsize then .w64 else w) srcObj (Int32.ofInt (Int.ofNat srcOff))
+      pushInstr (.store w dstStructPtr layout.offsets[k]! val)
+      k := k + 1
+    if owned then emitDec srcObj false
+    return k
+  | .objCtor _ fields =>
+    let mut k := leafIdx
+    for h : i in 0...fields.size do
+      let cv ← emitLoad .w64 srcObj (Int32.ofInt (Int.ofNat (8 + 8 * i)))
+      k ← emitUnboxUnpackObj layout fields[i] cv dstStructPtr k false
+    if owned then emitDec srcObj false
+    return k
+  | .optionShape inner =>
+    let tag ← emitObjTag srcObj ImpureType.tobject
+    let zeroV ← emitConst 0
+    let isSome ← emitBin .ne tag zeroV
+    let someBid ← freshBlockId
+    let noneBid ← freshBlockId
+    let doneBid ← freshBlockId
+    finishBlock (.br isSome someBid #[] noneBid #[] true)
+    startBlock noneBid
+    let z8 ← emitConst 0
+    pushInstr (.store .w8 dstStructPtr layout.offsets[leafIdx]! z8)
+    let innerTys := inner.flatten
+    for h : i in 0...innerTys.size do
+      let iw := layout.widths[leafIdx + 1 + i]!
+      let ioff := layout.offsets[leafIdx + 1 + i]!
+      let zv ← if iw == .f64 then emitFConst 0 false else if iw == .f32 then emitFConst 0 true else emitConst 0
+      pushInstr (.store iw dstStructPtr ioff zv)
+    finishBlock (.jmp doneBid #[])
+    startBlock someBid
+    let one8 ← emitConst 1
+    pushInstr (.store .w8 dstStructPtr layout.offsets[leafIdx]! one8)
+    let cv ← emitLoad .w64 srcObj 8
+    let _ ← emitUnboxUnpackObj layout inner cv dstStructPtr (leafIdx + 1) false
+    if owned then emitDec srcObj false
+    finishBlock (.jmp doneBid #[])
+    startBlock doneBid
+    return leafIdx + 1 + inner.leafCount
+
+/-- Populate all leaves of `dstStructPtr` from `vals`. -/
+private def emitAssignUnboxLeaves (layout : UnboxStructLayout) (dstStructPtr : VReg)
+    (vals : Array LeanCompat.UnboxLeafExprCompat) : LowerM Unit := do
+  if layout.totalSize <= 16 then
+    let z ← emitConst 0
+    pushInstr (.store .w64 dstStructPtr 0 z)
+    if layout.totalSize > 8 then
+      pushInstr (.store .w64 dstStructPtr 8 z)
+  let mut k : Nat := 0
+  for leaf in vals do
+    match leaf with
+    | .fvar x =>
+      let v ← lookupFVar x
+      pushInstr (.store layout.widths[k]! dstStructPtr layout.offsets[k]! v)
+      k := k + 1
+    | .lit bits ty =>
+      let w := widthOfUnboxScalarTy ty
+      let v ←
+        if w == .f64 then emitFConst bits false
+        else if w == .f32 then emitFConst bits true
+        else emitConst bits
+      pushInstr (.store w dstStructPtr layout.offsets[k]! v)
+      k := k + 1
+    | .callLeaf cid leafIdx =>
+      let some uc := (← get).unboxByCallId[cid]?
+        | throw s!"missing unboxByCallId for callLeaf {cid.name}"
+      let srcLayout := computeUnboxStructLayout uc.shape
+      let callPtr ← lookupFVar cid
+      let val ← emitLoad srcLayout.widths[leafIdx]! callPtr srcLayout.offsets[leafIdx]!
+      pushInstr (.store layout.widths[k]! dstStructPtr layout.offsets[k]! val)
+      k := k + 1
+    | .unpackObj x sub =>
+      let xReg ← lookupFVar x
+      k ← emitUnboxUnpackObj layout sub xReg dstStructPtr k true
+
+/-- Materialize a struct pointer `VReg` for `plan.retExprs[fv]` (for `.return` or unboxed `jmp` arg). -/
+private def materializeUnboxRetExpr (plan : LeanCompat.CalleeUnboxPlanCompat) (fv : FVarId) :
+    LowerM VReg := do
+  match plan.retExprs[fv]? with
+  | some (.structVar x) => lookupFVar x
+  | some (.leaves vals) =>
+    let uLayout := computeUnboxStructLayout plan.shape
+    let slotId ← allocStackSlot uLayout.slotSize 8 false
+    let ptr ← freshVReg
+    pushInstr (.stackAddr ptr slotId)
+    emitAssignUnboxLeaves uLayout ptr vals
+    return ptr
+  | none => throw s!"missing UnboxRetExpr for {fv.name}"
 
 /-- Emit `lean_ensure_exclusive_array(a)`: if `rc == 1` return `a`, else `lean_copy_expand_array_nonlinear(a, 0)`. -/
 private def emitEnsureExclusiveArray (a : VReg) : LowerM VReg := do
@@ -2183,6 +2494,180 @@ private def lowerBuiltinFap? (dst : VReg) (fn : Name) (argVRegs : Array VReg)
       pushInstr (.copy dst r)
       return some true
     else throw s!"{fn} expects >= 3 args"
+  -- `Init.System.Volatile` freestanding MMIO loads, stores, fence, and spin-wait hint
+  | `Volatile.load8 | `Volatile.load8._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.volatileLoad dst .w8 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `Volatile.load16 | `Volatile.load16._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.volatileLoad dst .w16 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `Volatile.load32 | `Volatile.load32._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.volatileLoad dst .w32 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `Volatile.load64 | `Volatile.load64._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.volatileLoad dst .w64 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `Volatile.store8 | `Volatile.store8._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.volatileStore .w8 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `Volatile.store16 | `Volatile.store16._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.volatileStore .w16 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `Volatile.store32 | `Volatile.store32._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.volatileStore .w32 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `Volatile.store64 | `Volatile.store64._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.volatileStore .w64 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `Volatile.fence | `Volatile.fence._redArg =>
+    pushInstr (.memBarrier .full)
+    pushInstr (.const dst 1)
+    return some true
+  | `Volatile.cpuPause | `Volatile.cpuPause._redArg =>
+    pushInstr .hwPause
+    pushInstr (.const dst 1)
+    return some true
+  -- `Init.Data.MutByteSlice` freestanding LE/BE raw loads and stores (hardware BSWAP / REV*)
+  | `MutByteSlice.rawLoadU8 | `MutByteSlice.rawLoadU8._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.load dst .w8 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `MutByteSlice.rawLoadU16LE | `MutByteSlice.rawLoadU16LE._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.load dst .w16 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `MutByteSlice.rawLoadU32LE | `MutByteSlice.rawLoadU32LE._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.load dst .w32 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `MutByteSlice.rawLoadU64LE | `MutByteSlice.rawLoadU64LE._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      pushInstr (.load dst .w64 argVRegs[0] 0)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `MutByteSlice.rawStoreU8 | `MutByteSlice.rawStoreU8._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.store .w8 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `MutByteSlice.rawStoreU16LE | `MutByteSlice.rawStoreU16LE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.store .w16 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `MutByteSlice.rawStoreU32LE | `MutByteSlice.rawStoreU32LE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.store .w32 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `MutByteSlice.rawStoreU64LE | `MutByteSlice.rawStoreU64LE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      pushInstr (.store .w64 argVRegs[0] 0 argVRegs[1])
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `MutByteSlice.rawLoadU16BE | `MutByteSlice.rawLoadU16BE._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      let raw ← emitLoad .w16 argVRegs[0] 0
+      pushInstr (.un dst .bswap16 raw)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `MutByteSlice.rawLoadU32BE | `MutByteSlice.rawLoadU32BE._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      let raw ← emitLoad .w32 argVRegs[0] 0
+      pushInstr (.un dst .bswap32 raw)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `MutByteSlice.rawLoadU64BE | `MutByteSlice.rawLoadU64BE._redArg =>
+    if h : argVRegs.size ≥ 1 then
+      let raw ← emitLoad .w64 argVRegs[0] 0
+      pushInstr (.un dst .bswap64 raw)
+      return some true
+    else throw s!"{fn} expects >= 1 arg"
+  | `MutByteSlice.rawStoreU16BE | `MutByteSlice.rawStoreU16BE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      let sw ← emitUn .bswap16 argVRegs[1]
+      pushInstr (.store .w16 argVRegs[0] 0 sw)
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `MutByteSlice.rawStoreU32BE | `MutByteSlice.rawStoreU32BE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      let sw ← emitUn .bswap32 argVRegs[1]
+      pushInstr (.store .w32 argVRegs[0] 0 sw)
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `MutByteSlice.rawStoreU64BE | `MutByteSlice.rawStoreU64BE._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      let sw ← emitUn .bswap64 argVRegs[1]
+      pushInstr (.store .w64 argVRegs[0] 0 sw)
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
+  | `MutByteSlice.zeroLoop | `MutByteSlice.zeroLoop._redArg =>
+    if h : argVRegs.size ≥ 2 then
+      let initAddr := argVRegs[0]
+      let initRem  ← emitUn (.zext .w32) argVRegs[1]
+      let z        ← emitConst 0
+      let one      ← emitConst 1
+      let eight    ← emitConst 8
+      let wLoopBid ← freshBlockId
+      let wBodyBid ← freshBlockId
+      let bLoopBid ← freshBlockId
+      let bBodyBid ← freshBlockId
+      let doneBid  ← freshBlockId
+      let pAddr1   ← freshVReg
+      let pRem1    ← freshVReg
+      let pAddr2   ← freshVReg
+      let pRem2    ← freshVReg
+      finishBlock (.jmp wLoopBid #[initAddr, initRem])
+      startBlock wLoopBid #[pAddr1, pRem1]
+      let ge8 ← emitBin .ule eight pRem1
+      finishBlock (.br ge8 wBodyBid #[] bLoopBid #[pAddr1, pRem1] true)
+      startBlock wBodyBid
+      pushInstr (.store .w64 pAddr1 0 z)
+      let nAddr1 ← emitBin .add pAddr1 eight
+      let nRem1  ← emitBin .sub pRem1 eight
+      finishBlock (.jmp wLoopBid #[nAddr1, nRem1])
+      startBlock bLoopBid #[pAddr2, pRem2]
+      let gt0 ← emitBin .ult z pRem2
+      finishBlock (.br gt0 bBodyBid #[] doneBid #[] true)
+      startBlock bBodyBid
+      pushInstr (.store .w8 pAddr2 0 z)
+      let nAddr2 ← emitBin .add pAddr2 one
+      let nRem2  ← emitBin .sub pRem2 one
+      finishBlock (.jmp bLoopBid #[nAddr2, nRem2])
+      startBlock doneBid
+      pushInstr (.const dst 1)
+      return some true
+    else throw s!"{fn} expects >= 2 args"
   | _ => return none
 
 private def closedTermOnceColdFn (ty : Expr) : String :=
@@ -2484,12 +2969,31 @@ private def lowerLsIntrinsic? (dst : VReg) (cfn : String)
     else throw "__ls_objc_send_hfa4_ret_f64 expects 3 args"
   | _ => return none
 
+/-- Strip balanced outer parentheses (e.g. `"(#1)"` -> `"#1"` for `DmaBuf.{fromPa, pa, intoPa}`)
+    without stripping ungrouped expressions like `"(a) + (b)"`. -/
+private partial def stripBalancedOuterParens (raw : String) : String :=
+  let s := raw.trimAscii.toString
+  if s.length >= 2 && s.startsWith "(" && s.endsWith ")" then
+    let rec check : List Char → Nat → Bool
+      | [], _ => false
+      | [')'], 1 => true
+      | [_], _ => false
+      | '(' :: rest, d => check rest (d + 1)
+      | ')' :: rest, d => if d > 1 then check rest (d - 1) else false
+      | _ :: rest, d => if d >= 1 then check rest d else false
+    if check s.toList 0 then
+      stripBalancedOuterParens ((s.drop 1).dropEnd 1).toString
+    else
+      s
+  else
+    s
+
 /-- Parse a single inline `@[extern c inline "..."]` argument token:
-    - `#<k>` (1-indexed argument in `rawRegs`)
+    - `#<k>` or `(#<k>)` (1-indexed argument in `rawRegs`)
     - `lean_box(<n>)` (tagged scalar literal `((n <<< 1) ||| 1)`)
     - decimal integer literal `<n>` -/
 private def evalInlineCArg? (tok : String) (rawRegs : Array VReg) : LowerM (Option VReg) := do
-  let s := tok.trimAscii.toString
+  let s := stripBalancedOuterParens tok
   if s.startsWith "#" then
     let idxStr := (s.drop 1).toString.trimAscii.toString
     match idxStr.toNat? with
@@ -2514,12 +3018,12 @@ private def evalInlineCArg? (tok : String) (rawRegs : Array VReg) : LowerM (Opti
     | none => return none
 
 /-- Lower supported inline `@[extern c inline "..."]` C patterns directly to LowIR:
-    - `#<k>` (argument copy, e.g. `#1`)
+    - `#<k>` / `(#<k>)` (argument copy, e.g. `DmaBuf.{fromPa, pa, intoPa}`)
     - `lean_box(<n>)` (e.g. `Lean.keepEffect`: `lean_box(0)`)
     - `lean_apply_<m>(<a0>, ..., <am>)` (e.g. `Lean.effectThen`: `lean_apply_1(#4, lean_box(0))`) -/
 private def lowerInlineCPattern? (dst : VReg) (pat : String) (rawRegs : Array VReg) :
     LowerM (Option Unit) := do
-  let p := pat.trimAscii.toString
+  let p := stripBalancedOuterParens pat
   if let some reg ← evalInlineCArg? p rawRegs then
     pushInstr (.copy dst reg)
     return some ()
@@ -2548,7 +3052,25 @@ private def lowerInlineCPattern? (dst : VReg) (pat : String) (rawRegs : Array VR
   return none
 
 private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : LowerM Unit := do
-  let env := (← get).env
+  let st0 ← get
+  if st0.unboxKnownShared.contains decl.fvarId then
+    let one ← emitConst 1
+    bindFVar decl.fvarId one decl.type
+    return
+  if st0.unboxCalleePlan?.any (·.elidedLets.contains decl.fvarId) then
+    return
+  if st0.unboxVirtVars.contains decl.fvarId && !st0.unboxByCallId.contains decl.fvarId then
+    return
+  if let some (cid, leafIdx) := st0.unboxLeafReads[decl.fvarId]? then
+    let some uc := st0.unboxByCallId[cid]?
+      | throw s!"missing unboxByCallId for leaf read {decl.fvarId.name}"
+    let uLayout := computeUnboxStructLayout uc.shape
+    let callPtr ← lookupFVar cid
+    let dst ← freshVReg
+    bindFVar decl.fvarId dst decl.type
+    pushInstr (.load dst uLayout.widths[leafIdx]! callPtr uLayout.offsets[leafIdx]!)
+    return
+  let env := st0.env
   -- Fast-path lazy string literals / SimpleGroundExpr strings so `__ls_cstr`/`__ls_sym_addr`
   -- never emit dead `SimpleGroundExpr` loads or `lean_mk_string_unchecked` calls.
   match decl.value with
@@ -2688,6 +3210,46 @@ private def lowerLetValue (decl : LetDecl .impure) (needsMat : Bool := true) : L
         pushInstr (.call (some dst) "lean_apply_m" #[src, nReg, arrPtr])
   | .fap fn args _ =>
     let sig? ← (LeanCompat.lookupImpureSig? fn : CoreM _)
+    let stNow ← get
+    if let some plan := stNow.unboxCalleePlan? then
+      if let some fwdCallee := plan.forwardedCalls[decl.fvarId]? then
+        let fwdSig? ← (LeanCompat.lookupImpureSig? fwdCallee : CoreM _)
+        let mut filtered : Array VReg := #[]
+        let mut filteredTys : Array ValTy := #[]
+        match fwdSig? with
+        | some sig =>
+          for (p, a) in sig.params.zip args do
+            if !p.type.isVoid then
+              filtered := filtered.push (← argToVReg a)
+              filteredTys := filteredTys.push (valTyOfImpureType p.type)
+        | none =>
+          for a in args do
+            filtered := filtered.push (← argToVReg a)
+            filteredTys := filteredTys.push .int
+        let argTysArg := if filteredTys.any ValTy.isFloat then filteredTys else #[]
+        let uLayout := computeUnboxStructLayout plan.shape
+        let unboxSym := LeanCompat.symbolNameOf env fwdCallee ++ "___unbox"
+        pushInstr (.call (some dst) unboxSym filtered argTysArg uLayout.retValTy)
+        return
+    if let some ucall := stNow.unboxByCallId[decl.fvarId]? then
+      let uSig? ← (LeanCompat.lookupImpureSig? ucall.calleeName : CoreM _)
+      let mut filtered : Array VReg := #[]
+      let mut filteredTys : Array ValTy := #[]
+      match uSig? with
+      | some sig =>
+        for (p, a) in sig.params.zip args do
+          if !p.type.isVoid then
+            filtered := filtered.push (← argToVReg a)
+            filteredTys := filteredTys.push (valTyOfImpureType p.type)
+      | none =>
+        for a in args do
+          filtered := filtered.push (← argToVReg a)
+          filteredTys := filteredTys.push .int
+      let argTysArg := if filteredTys.any ValTy.isFloat then filteredTys else #[]
+      let uLayout := computeUnboxStructLayout ucall.shape
+      let unboxSym := LeanCompat.symbolNameOf env ucall.calleeName ++ "___unbox"
+      pushInstr (.call (some dst) unboxSym filtered argTysArg uLayout.retValTy)
+      return
     -- First check builtin scalar / CT ops (keeps `ctEq4` & scalar ops fast & unchanged)
     let extEntry? := LeanCompat.getExternCEntry? env fn
     let isStdExtern := match extEntry? with | some (.standard ..) => true | _ => false
@@ -3036,9 +3598,14 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
     | _, _ => pure ()
     lowerLetValue decl (decl.fvarId == rv)
     recordPubLetIfPure decl
-    let r ← lookupFVar rv
-    emitScopeExitSecretWipes
-    finishBlock (.ret (some r))
+    if let some plan := (← get).unboxCalleePlan? then
+      let ptr ← materializeUnboxRetExpr plan rv
+      emitScopeExitSecretWipes
+      finishBlock (.ret (some ptr))
+    else
+      let r ← lookupFVar rv
+      emitScopeExitSecretWipes
+      finishBlock (.ret (some r))
   | .let decl k =>
     let env := (← get).env
     let needsMat :=
@@ -3050,15 +3617,17 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
     recordPubLetIfPure decl
     lowerCode k
   | .sset fv i offset y ty k _ =>
-    let base ← lookupFVar fv
-    let val ← lookupFVar y
-    let w := widthOfImpureType ty
-    pushInstr (.store w base (Int32.ofInt (Int.ofNat (8 + 8 * i + offset))) val)
+    if !(← get).unboxCalleePlan?.any (·.elidedScalarWrites.contains fv) then
+      let base ← lookupFVar fv
+      let val ← lookupFVar y
+      let w := widthOfImpureType ty
+      pushInstr (.store w base (Int32.ofInt (Int.ofNat (8 + 8 * i + offset))) val)
     lowerCode k
   | .uset fv i y k _ =>
-    let base ← lookupFVar fv
-    let val ← lookupFVar y
-    pushInstr (.store .w64 base (Int32.ofInt (Int.ofNat (8 + 8 * i))) val)
+    if !(← get).unboxCalleePlan?.any (·.elidedScalarWrites.contains fv) then
+      let base ← lookupFVar fv
+      let val ← lookupFVar y
+      pushInstr (.store .w64 base (Int32.ofInt (Int.ofNat (8 + 8 * i))) val)
     lowerCode k
   | .oset fv i y k _ =>
     let base ← lookupFVar fv
@@ -3071,13 +3640,13 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
     pushInstr (.store .w8 base 7 tagReg)
     lowerCode k
   | .inc fv n check persistent k _ =>
-    if !persistent then
+    if !persistent && !(← get).unboxVirtVars.contains fv then
       if (← lookupStackCtor? fv).isNone && !(← isUnmaterializedLazyStr fv) then
         let v ← lookupFVar fv
         emitInc v n check
     lowerCode k
   | .dec fv _ check persistent _ k _ =>
-    if !persistent then
+    if !persistent && !(← get).unboxVirtVars.contains fv then
       if let some (_, info, totalBytes, isSec) ← lookupStackCtor? fv then
         let base ← lookupFVar fv
         let wipeInfo? := (← get).secretWipeMap[fv]?
@@ -3103,16 +3672,18 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
         emitDec v check
     lowerCode k
   | .del fv k _ =>
-    if let some (_, _, totalBytes, isSec) ← lookupStackCtor? fv then
-      if isSec then
-        let base ← lookupFVar fv
-        emitSecretStackWipe fv base totalBytes
-    else if let some wipeInfo := (← get).secretWipeMap[fv]? then
-      let v ← lookupFVar fv
-      emitHeapSecretWipe v wipeInfo (alreadyReleasedObjs := true)
-    else if !(← isUnmaterializedLazyStr fv) then
-      let v ← lookupFVar fv
-      emitDel v
+    let stDel ← get
+    if !stDel.unboxVirtVars.contains fv && !stDel.unboxKnownErased.contains fv then
+      if let some (_, _, totalBytes, isSec) ← lookupStackCtor? fv then
+        if isSec then
+          let base ← lookupFVar fv
+          emitSecretStackWipe fv base totalBytes
+      else if let some wipeInfo := (← get).secretWipeMap[fv]? then
+        let v ← lookupFVar fv
+        emitHeapSecretWipe v wipeInfo (alreadyReleasedObjs := true)
+      else if !(← isUnmaterializedLazyStr fv) then
+        let v ← lookupFVar fv
+        emitDel v
     lowerCode k
   | .jp decl k =>
     let jpBid ← freshBlockId
@@ -3126,7 +3697,7 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
             { st with uniqueFVars := st.uniqueFVars.push p.fvarId }
           else st
       jpParams := jpParams.push pv
-    modify fun st => { st with jpMap := st.jpMap.push (decl.fvarId, jpBid, jpParams) }
+    modify fun st => { st with jpMap := st.jpMap.push (decl.fvarId, jpBid, decl.params, jpParams) }
     -- Save current active block cursor while lowering the join point body
     let savedBlk := (← get).curBlock
     let savedParams := (← get).curParams
@@ -3137,27 +3708,59 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
     modify fun st => { st with curBlock := savedBlk, curParams := savedParams, curInstrs := savedInstrs }
     lowerCode k
   | .jmp fv args =>
-    let (bid, _) ← lookupJp fv
+    let (bid, jpDeclParams, _) ← lookupJp fv
+    let stJmp ← get
     let mut aRegs : Array VReg := #[]
-    for a in args do
-      aRegs := aRegs.push (← argToVReg a)
+    for h : i in 0...args.size do
+      let a := args[i]
+      let p? := jpDeclParams[i]?
+      let isKnownShared := p?.any fun p => stJmp.unboxKnownShared.contains p.fvarId
+      let isUnboxedJp := match stJmp.unboxCalleePlan?, p? with
+        | some plan, some p => plan.unboxedJpParams.contains p.fvarId
+        | _, _ => false
+      if isKnownShared then
+        aRegs := aRegs.push (← emitConst 1)
+      else if isUnboxedJp then
+        let some plan := stJmp.unboxCalleePlan? | throw "missing unboxCalleePlan in jmp"
+        match a with
+        | .fvar argFv =>
+          aRegs := aRegs.push (← materializeUnboxRetExpr plan argFv)
+        | _ => throw s!"expected fvar argument for unboxedJpParam in jmp {fv.name}"
+      else
+        aRegs := aRegs.push (← argToVReg a)
     finishBlock (.jmp bid aRegs)
   | .return fv =>
-    let rv ← lookupFVar fv
-    emitScopeExitSecretWipes
-    finishBlock (.ret (some rv))
+    if let some plan := (← get).unboxCalleePlan? then
+      let ptr ← materializeUnboxRetExpr plan fv
+      emitScopeExitSecretWipes
+      finishBlock (.ret (some ptr))
+    else
+      let rv ← lookupFVar fv
+      emitScopeExitSecretWipes
+      finishBlock (.ret (some rv))
   | .unreach _ =>
     pushInstr (.call none "lean_internal_panic_unreachable" #[])
     pushInstr (.trap "unreach")
     finishBlock (.ret none)
   | .cases cs =>
-    let discrRaw ← lookupFVar cs.discr
-    let discrTy ← lookupFVarType cs.discr
+    if (← get).unboxKnownShared.contains cs.discr then
+      if let some (_, trueBr) := splitBoolCasesImpure cs then
+        lowerCode trueBr
+        return
     let discr ←
-      if discrTy.isObj then
-        emitObjTag discrRaw discrTy
-      else
-        pure discrRaw
+      if let some (cid, tagIdx) := (← get).unboxOptionTags[cs.discr]? then
+        let some uc := (← get).unboxByCallId[cid]?
+          | throw s!"missing unboxByCallId for optionTag {cs.discr.name}"
+        let uLayout := computeUnboxStructLayout uc.shape
+        let callPtr ← lookupFVar cid
+        emitLoad .w8 callPtr uLayout.offsets[tagIdx]!
+      else do
+        let discrRaw ← lookupFVar cs.discr
+        let discrTy ← lookupFVarType cs.discr
+        if discrTy.isObj then
+          emitObjTag discrRaw discrTy
+        else
+          pure discrRaw
     -- Save current block cursor before lowering alternative bodies
     let savedBlk := (← get).curBlock
     let savedParams := (← get).curParams
@@ -3365,11 +3968,40 @@ private partial def collectNonUniqueFVars (c : Code .impure) (acc : FVarIdSet :=
     collectNonUniqueFVars k acc
   | .jmp _ _ | .return _ | .unreach _ => acc
 
+private def packCallerUnboxMaps (ucalls : Array LeanCompat.CallerUnboxCallCompat) :
+    Std.HashMap FVarId LeanCompat.CallerUnboxCallCompat ×
+    FVarIdSet ×
+    Std.HashMap FVarId (FVarId × Nat) ×
+    FVarIdSet ×
+    FVarIdSet ×
+    Std.HashMap FVarId (FVarId × Nat) := Id.run do
+  let mut byCallId : Std.HashMap FVarId LeanCompat.CallerUnboxCallCompat := {}
+  let mut virtVars : FVarIdSet := {}
+  let mut leafReads : Std.HashMap FVarId (FVarId × Nat) := {}
+  let mut knownShared : FVarIdSet := {}
+  let mut knownErased : FVarIdSet := {}
+  let mut optionTags : Std.HashMap FVarId (FVarId × Nat) := {}
+  for uc in ucalls do
+    byCallId := byCallId.insert uc.callLetId uc
+    for fv in uc.virtVars do
+      virtVars := virtVars.insert fv
+    for (fv, leafIdx) in uc.leafReads do
+      leafReads := leafReads.insert fv (uc.callLetId, leafIdx)
+    for fv in uc.knownShared do
+      knownShared := knownShared.insert fv
+    for fv in uc.knownErased do
+      knownErased := knownErased.insert fv
+    for (fv, tagIdx) in uc.optionTagLeaves do
+      optionTags := optionTags.insert fv (uc.callLetId, tagIdx)
+  return (byCallId, virtVars, leafReads, knownShared, knownErased, optionTags)
+
 /-- Lower a single `LCNF.Decl .impure` into a `LowIR.Func`. -/
 def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := none)
-    (overrideExported? : Option Bool := none) (wipeHook? : Option String := none) :
+    (overrideExported? : Option Bool := none) (wipeHook? : Option String := none)
+    (unboxCalleePlan? : Option LeanCompat.CalleeUnboxPlanCompat := none) :
     CoreM (Except String LowIR.Func) := do
   let env ← getEnv
+  let opts ← getOptions
   let code ←
     match decl.value with
     | .code c => pure c
@@ -3396,6 +4028,17 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
         initUniqueFVars := initUniqueFVars.push p.fvarId
   let psNoVoid := decl.params.filter (!·.type.isVoid)
   let useBoxedArrayAbi := psNoVoid.size > 16 && isBoxedName decl.name
+  let allowUnbox := !useBoxedArrayAbi && canDeclUseUnboxScalars env opts decl
+  let activeCalleePlan? := if allowUnbox then unboxCalleePlan? else none
+  let activeCallerCalls : Array LeanCompat.CallerUnboxCallCompat :=
+    if !allowUnbox then
+      #[]
+    else
+      match activeCalleePlan? with
+      | some p => p.callerCalls.filter (fun uc => isSafeUnboxCallee env uc.calleeName)
+      | none => (LeanCompat.analyzeCallerUnboxCallsCompat env decl).filter (fun uc => isSafeUnboxCallee env uc.calleeName)
+  let (unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
+    packCallerUnboxMaps activeCallerCalls
   let useTco := !useBoxedArrayAbi && !psNoVoid.isEmpty && hasSelfTailCall decl.name code
   let initSt : LowerState := {
     env
@@ -3408,6 +4051,13 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
     trackUnique
     nonUniqueFVars
     uniqueFVars := initUniqueFVars
+    unboxCalleePlan? := activeCalleePlan?
+    unboxByCallId
+    unboxVirtVars
+    unboxLeafReads
+    unboxKnownShared
+    unboxKnownErased
+    unboxOptionTags
     nextBlock := if useTco then 2 else 1
   }
   let (res, st) ← ((do
@@ -3458,11 +4108,17 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
   | .error e => return .error e
   | .ok params =>
     let ordered := orderBlocksRPO st.blocks
-    let sym := overrideSymbol?.getD (LeanCompat.symbolNameOf env decl.name)
+    let defaultSym :=
+      let base := LeanCompat.symbolNameOf env decl.name
+      if activeCalleePlan?.isSome then base ++ "___unbox" else base
+    let sym := overrideSymbol?.getD defaultSym
     let exp := overrideExported?.getD true
     let rawParamTys := if useBoxedArrayAbi then #[ValTy.int] else psNoVoid.map (fun p => valTyOfImpureType p.type)
     let paramTys := if rawParamTys.any ValTy.isFloat then rawParamTys else #[]
-    let retTy := valTyOfImpureType decl.type
+    let retTy := match activeCalleePlan? with
+      | some p => (computeUnboxStructLayout p.shape).retValTy
+      | none   => valTyOfImpureType decl.type
+    let fnName := if activeCalleePlan?.isSome then decl.name.toString ++ "___unbox" else decl.name.toString
     let mut secretParams : Array VReg := #[]
     let mut secretPtrParams : Array VReg := #[]
     if isSec && !useBoxedArrayAbi then
@@ -3479,7 +4135,7 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
               secretParams := secretParams.push vr
         nonVoidIdx := nonVoidIdx + 1
     return .ok {
-      name := decl.name.toString
+      name := fnName
       symbol := sym
       exported := exp
       params
@@ -3492,6 +4148,93 @@ def lowerImpureDecl (decl : Decl .impure) (overrideSymbol? : Option String := no
       secretPtrParams
       noAlloc := isSec
     }
+
+/-- Synthesize the thin exported `<sym>` ABI wrapper around `<sym>___unbox`, packing the returned
+    C struct into a boxed `lean_object*`. -/
+private def buildUnboxBoxedWrapperFunc (decl : Decl .impure) (baseSym : String)
+    (unboxFn : LowIR.Func) (shape : LeanCompat.UnboxReturnShapeCompat) :
+    CoreM (Except String LowIR.Func) := do
+  let env ← getEnv
+  let psNoVoid := decl.params.filter (!·.type.isVoid)
+  let uLayout := computeUnboxStructLayout shape
+  let initSt : LowerState := {
+    env
+    selfName := decl.name
+    fnSecret := false
+    nextBlock := 1
+  }
+  let (res, st) ← ((do
+    let mut ps : Array VReg := #[]
+    for _ in psNoVoid do
+      ps := ps.push (← freshVReg)
+    let mut cleanPs : Array VReg := #[]
+    for (p, vr) in psNoVoid.zip ps do
+      let pw := widthOfImpureType p.type
+      if pw == Width.w64 || pw.isFloat then
+        cleanPs := cleanPs.push vr
+      else
+        cleanPs := cleanPs.push (← emitUn (.zext pw) vr)
+    let structPtr ← emitCallTyped unboxFn.symbol cleanPs unboxFn.paramTys uLayout.retValTy
+    let (boxedObj, _) ← emitUnboxPackAlloc uLayout shape structPtr 0
+    finishBlock (.ret (some boxedObj))
+    return ps
+  ).run).run initSt
+  match res with
+  | .error e => return .error e
+  | .ok params =>
+    return .ok {
+      name := decl.name.toString
+      symbol := baseSym
+      exported := true
+      params
+      paramTys := unboxFn.paramTys
+      retTy := valTyOfImpureType decl.type
+      stackSlots := st.stackSlots
+      blocks := orderBlocksRPO st.blocks
+      secret := false
+      noAlloc := false
+    }
+
+/-- Check whether `decl` is eligible for `unboxReturnExt` `<sym>___unbox` emission, enforcing
+    strict `@[secret]` / `@*` cell preservation. -/
+def getSafeCalleeUnboxPlan? (decl : Decl .impure) :
+    CoreM (Option LeanCompat.CalleeUnboxPlanCompat) := do
+  let env ← getEnv
+  let opts ← getOptions
+  let .code _ := decl.value | return none
+  if !canDeclUseUnboxScalars env opts decl then
+    return none
+  let some uplan := LeanCompat.buildCalleeUnboxPlanCompat? env decl | return none
+  for (_, fwdFn) in uplan.forwardedCalls do
+    if !isSafeUnboxCallee env fwdFn then return none
+  for uc in uplan.callerCalls do
+    if !isSafeUnboxCallee env uc.calleeName then return none
+  return some uplan
+
+/-- Lower `decl` into `[<sym>___unbox, <sym>]` (or `[<sym>___unbox]` when `skipBoxed = true`)
+    when registered in `unboxReturnExt`, or `[<sym>]` otherwise. -/
+def lowerImpureDeclWithUnbox (decl : Decl .impure) (wipeHook? : Option String := none)
+    (skipBoxed : Bool := false) : CoreM (Except String (Array LowIR.Func)) := do
+  let env ← getEnv
+  let sym := LeanCompat.symbolNameOf env decl.name
+  match ← getSafeCalleeUnboxPlan? decl with
+  | some uplan =>
+    let unboxSym := sym ++ "___unbox"
+    match ← lowerImpureDecl decl (overrideSymbol? := some unboxSym)
+        (overrideExported? := some true) (wipeHook? := wipeHook?)
+        (unboxCalleePlan? := some uplan) with
+    | .error e => return .error e
+    | .ok unboxFn =>
+      if skipBoxed then
+        return .ok #[unboxFn]
+      else
+        match ← buildUnboxBoxedWrapperFunc decl sym unboxFn uplan.shape with
+        | .ok wrapFn => return .ok #[unboxFn, wrapFn]
+        | .error e => return .error e
+  | none =>
+    match ← lowerImpureDecl decl (wipeHook? := wipeHook?) with
+    | .ok fn => return .ok #[fn]
+    | .error e => return .error e
 
 /-- Compile a single Lean declaration in the current `Environment` directly to `LowIR.Func`. -/
 def compileEnvDeclToLowIR (declName : Name) : CoreM (Except String LowIR.Func) := do
@@ -4287,6 +5030,14 @@ private def lowerDeclsToLowIRModule (modName : Name) (localDecls : Array (Decl .
   let mut runtimeDeclSteps : Array ModInitStep := #[]
   let mut metaDeclSteps : Array ModInitStep := #[]
   let mut mainDecl? : Option (Decl .impure) := none
+  let mut deferredBoxedWrappers : Array (String × LowIR.Func) := #[]
+  let localDeclNames : NameSet := localDecls.foldl (init := {}) fun s d => s.insert d.name
+  let hasScalarTwin (n : Name) : Bool :=
+    localDeclNames.contains (n ++ `_scalar) ||
+    match n with
+    | .str p "_redArg" =>
+      localDeclNames.contains (p ++ `_scalar ++ `_redArg) || localDeclNames.contains (p ++ `_scalar)
+    | _ => false
 
   for decl in localDecls do
     if LeanCompat.isLsMetaRelatedName decl.name then
@@ -4394,9 +5145,45 @@ private def lowerDeclsToLowIRModule (modName : Name) (localDecls : Array (Decl .
             funcs := funcs.push wrapFn
           | .error e => return .error s!"while lowering {decl.name}: {e}"
         | none =>
-          match ← lowerImpureDecl decl (wipeHook? := wipeHook?) with
-          | .ok fn => funcs := funcs.push fn
-          | .error e => return .error s!"while lowering {decl.name}: {e}"
+          match ← getSafeCalleeUnboxPlan? decl with
+          | some uplan =>
+            let unboxSym := sym ++ "___unbox"
+            match ← lowerImpureDecl decl (overrideSymbol? := some unboxSym)
+                (overrideExported? := some true) (wipeHook? := wipeHook?)
+                (unboxCalleePlan? := some uplan) with
+            | .error e => return .error s!"while lowering {decl.name}___unbox: {e}"
+            | .ok unboxFn =>
+              funcs := funcs.push unboxFn
+              match ← buildUnboxBoxedWrapperFunc decl sym unboxFn uplan.shape with
+              | .error e => return .error s!"while building unbox wrapper {decl.name}: {e}"
+              | .ok wrapFn =>
+                if skipBoxed then
+                  deferredBoxedWrappers := deferredBoxedWrappers.push (sym, wrapFn)
+                else
+                  funcs := funcs.push wrapFn
+          | none =>
+            match ← lowerImpureDecl decl (wipeHook? := wipeHook?) with
+            | .ok fn =>
+              if skipBoxed && hasScalarTwin decl.name && (getExportNameFor? env decl.name).isNone then
+                deferredBoxedWrappers := deferredBoxedWrappers.push (sym, fn)
+              else
+                funcs := funcs.push fn
+            | .error e => return .error s!"while lowering {decl.name}: {e}"
+
+  if !deferredBoxedWrappers.isEmpty then
+    let mut refSyms : Std.HashSet String := {}
+    for g in globals do
+      for rel in g.relocs do
+        refSyms := refSyms.insert rel.symbol
+    for fn in funcs do
+      for b in fn.blocks do
+        for ins in b.instrs do
+          match ins with
+          | .call _ s _ _ _ | .globalAddr _ s => refSyms := refSyms.insert s
+          | _ => pure ()
+    for (wSym, wFn) in deferredBoxedWrappers do
+      if refSyms.contains wSym then
+        funcs := funcs.push wFn
 
   funcs := applyWeakSyms (applyHfaOverrides funcs hfaSpecs) weakSyms
 

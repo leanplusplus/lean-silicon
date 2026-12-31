@@ -68,6 +68,23 @@ private def evalConstUn? (op : UnOp) (v : UInt64) : Option UInt64 :=
   | .sext .w16 => some (let b := v &&& 0xFFFF; if (b &&& 0x8000) != 0 then b ||| 0xFFFFFFFFFFFF0000 else b)
   | .sext .w32 => some (let b := v &&& 0xFFFFFFFF; if (b &&& 0x80000000) != 0 then b ||| 0xFFFFFFFF00000000 else b)
   | .sext .w64 => some v
+  | .bswap16   =>
+    let b0 := (v &&& 0xFF) <<< 8
+    let b1 := (v >>> 8) &&& 0xFF
+    some (b0 ||| b1)
+  | .bswap32   =>
+    let b0 := (v &&& 0xFF) <<< 24
+    let b1 := ((v >>> 8) &&& 0xFF) <<< 16
+    let b2 := ((v >>> 16) &&& 0xFF) <<< 8
+    let b3 := (v >>> 24) &&& 0xFF
+    some (b0 ||| b1 ||| b2 ||| b3)
+  | .bswap64   =>
+    Id.run do
+      let mut r : UInt64 := 0
+      for i in [0 : 8] do
+        let b := (v >>> UInt64.ofNat (i * 8)) &&& 0xFF
+        r := r ||| (b <<< UInt64.ofNat ((7 - i) * 8))
+      return some r
   | _          => none
 
 private def isPureRemovable : Instr → Bool

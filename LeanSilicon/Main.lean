@@ -177,17 +177,18 @@ unsafe def compileModuleDecls (opts : CliOpts) (modStr : String) (outObjPath : S
     let mut compiledDecls : Array (Lean.Compiler.LCNF.Decl .impure) := #[]
     for ds in declStrs do
       let dn := parseName ds
-      let (fn, decl) ← runCore env do
+      let (fns, decl) ← runCore env do
         let some d ← LeanSilicon.Frontend.LeanCompat.getOrCompileImpureDecl dn
           | throwError "no LCNF.Decl .impure found for {dn}"
-        match ← lowerImpureDecl d (wipeHook? := opts.wipeHook?) with
-        | .ok f => return (f, d)
+        match ← lowerImpureDeclWithUnbox d (wipeHook? := opts.wipeHook?) (skipBoxed := opts.skipBoxed) with
+        | .ok fs => return (fs, d)
         | .error e => throwError "ImpureBridge failed on {dn}: {e}"
-      let errs := checkFunc fn
-      if !errs.isEmpty then
-        for e in errs do IO.eprintln s!"check error in {dn}: {e}"
-        return 1
-      lowFuncs := lowFuncs.push fn
+      for fn in fns do
+        let errs := checkFunc fn
+        if !errs.isEmpty then
+          for e in errs do IO.eprintln s!"check error in {dn}: {e}"
+          return 1
+        lowFuncs := lowFuncs.push fn
       compiledDecls := compiledDecls.push decl
     let rc ← emitLowMod opts #[] lowFuncs outObjPath modStr
     if rc == 0 && (opts.secretManifestPath?.isSome || opts.emitSecretManifest) then

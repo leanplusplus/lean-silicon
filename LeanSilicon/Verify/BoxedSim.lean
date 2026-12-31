@@ -132,6 +132,7 @@ structure SimEnv where
   liveAllocs : Nat := 0
   totalAllocs : Nat := 0
   totalFrees : Nat := 0
+  lastXmm0 : UInt64 := 0
   deriving Inhabited
 
 private def alignU64 (v a : UInt64) : UInt64 :=
@@ -377,7 +378,11 @@ partial def callAddrOnX86 (se : SimEnv) (entryAddr : UInt64) (args : Array UInt6
     | .r9  => BitVec.ofNat 64 (args.getD 5 0).toNat
     | _ => 0#64
 
-  let mut regs := makeBareRegs gprInit (BitVec.ofNat 64 entryAddr.toNat)
+  let base := makeBareRegs gprInit (BitVec.ofNat 64 entryAddr.toNat)
+  let mut regs : Regs := {
+    base with
+    cr4 := { base.cr4 with osfxsr := true, osxmmexcpt := true }
+  }
   let mut steps : Nat := 0
 
   let getArg (r : Regs) (m : FastMem) (idx : Nat) : UInt64 :=
@@ -401,7 +406,8 @@ partial def callAddrOnX86 (se : SimEnv) (entryAddr : UInt64) (args : Array UInt6
       for csr in #[Gpr.rbp, .rbx, .r12, .r13, .r14, .r15] do
         if regs.gpr.get csr != gprInit csr then
           throw s!"callee-saved register clobbered!"
-      return (UInt64.ofNat (regs.gpr.get .rax).toNat, curSe, steps)
+      let xmm0Bits := UInt64.ofNat ((regs.vec.get 0#5).truncate 64).toNat
+      return (UInt64.ofNat (regs.gpr.get .rax).toNat, { curSe with lastXmm0 := xmm0Bits }, steps)
 
     -- Check if RIP entered an external Lean runtime stub
     if let some rtName := curSe.rtStubByAddr[ripU64]? then
@@ -410,6 +416,7 @@ partial def callAddrOnX86 (se : SimEnv) (entryAddr : UInt64) (args : Array UInt6
       let a0 := getArg regs curSe.mem 0
       let a1 := getArg regs curSe.mem 1
       let a2 := getArg regs curSe.mem 2
+      let mut fpRetBits? : Option UInt64 := none
       let (retVal, nextSe, extraSteps) ←
         match rtName with
         | "lean_alloc_object" =>
@@ -559,6 +566,25 @@ partial def callAddrOnX86 (se : SimEnv) (entryAddr : UInt64) (args : Array UInt6
             m := m.insert (newArr + 24 + UInt64.ofNat sz) (UInt8.ofNat (a1.toNat &&& 0xFF))
             let se2 := simDecObj { se1 with mem := m } a0
             pure (newArr, se2, 0)
+        | "lean_alloc_sarray" =>
+          let esz := a0.toNat
+          let sz := a1.toNat
+          let cap := max a2.toNat sz
+          let (ptr, se1) := simAlloc curSe (24 + esz * cap)
+          let mut m := se1.mem
+          m := fmWriteU32LE m ptr 1
+          m := m.insert (ptr + 6) (UInt8.ofNat esz)
+          m := m.insert (ptr + 7) 248
+          m := fmWriteU64LE m (ptr + 8) (UInt64.ofNat sz)
+          m := fmWriteU64LE m (ptr + 16) (UInt64.ofNat cap)
+          pure (ptr, { se1 with mem := m }, 0)
+        | "l_Float_ofScientific" =>
+          let m := (a0 >>> 1).toNat
+          let s := a1 != 0
+          let e := (a2 >>> 1).toNat
+          let fv := (Float.ofScientific m s e).toBits
+          fpRetBits? := some fv
+          pure (fv, curSe, 0)
         | "lean_obj_once_cold" | "lean_uint64_once_cold" | "lean_usize_once_cold"
         | "lean_uint32_once_cold" | "lean_uint16_once_cold" | "lean_uint8_once_cold" =>
           let state := fmReadU32LE curSe.mem a1
@@ -573,8 +599,31 @@ partial def callAddrOnX86 (se : SimEnv) (entryAddr : UInt64) (args : Array UInt6
             if rtName == "lean_obj_once_cold" then
               se2 := simMarkPersistent se2 v
             pure (v, se2, st1)
+        | "lean_float_once_cold" | "lean_float32_once_cold" =>
+          let state := fmReadU32LE curSe.mem a1
+          if state == 1 then
+            let fv := fmReadU64LE curSe.mem a0
+            fpRetBits? := some fv
+            pure (fv, curSe, 0)
+          else
+            -- Execute 0-arg _init_* at `a2` to capture its xmm0 return value
+            let subRsp := ((rspNow - 256) / 16) * 16
+            let (_, se1, st1) ← callAddrOnX86 curSe a2 #[] subRsp maxSteps
+            -- Wait: callAddrOnX86 creates its own `regs`, so read from a small helper or store in se1?
+            -- Let's inspect below!
+            let fv := se1.lastXmm0
+            let se2 := { se1 with mem := fmWriteU32LE (fmWriteU64LE se1.mem a0 fv) a1 1 }
+            fpRetBits? := some fv
+            pure (fv, se2, st1)
         | s =>
-          if s.startsWith "lean_apply_" then
+          if s.startsWith "initialize_Init" || s.startsWith "runtime_initialize_Init" || s.startsWith "meta_initialize_Init" then
+            let (p, se1) := simAlloc curSe 16
+            let m := fmWriteU32LE se1.mem p 1
+            let m := fmSet m (p + 6) 1
+            let m := fmSet m (p + 7) 0
+            let m := fmWriteU64LE m (p + 8) 1
+            pure (p, { se1 with mem := m }, 0)
+          else if s.startsWith "lean_apply_" then
             let suffix := s.drop 11
             let k := suffix.toNat?.getD 0
             if k == 0 then throw s!"unsupported closure apply stub: {s}"
@@ -587,9 +636,13 @@ partial def callAddrOnX86 (se : SimEnv) (entryAddr : UInt64) (args : Array UInt6
             throw s!"unhandled external runtime call in BoxedSim: {rtName}"
       curSe := nextSe
       steps := steps + 1 + extraSteps
-      -- Return from stub: rax := retVal, rsp += 8, rip := callerRet
+      -- Return from stub: rax := retVal, xmm0 := fpRetBits? (if FP), rsp += 8, rip := callerRet
+      let nextVec := match fpRetBits? with
+        | some fv => regs.vec.set 0#5 (BitVec.ofNat 512 fv.toNat)
+        | none => regs.vec
       regs := { regs with
         gpr := (regs.gpr.set .rax (BitVec.ofNat 64 retVal.toNat)).set .rsp (BitVec.ofNat 64 (rspNow + 8).toNat)
+        vec := nextVec
         rip := BitVec.ofNat 64 callerRet.toNat
       }
       continue

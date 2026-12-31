@@ -46,6 +46,7 @@ EXTRA_OBJS=("$@")
   -o "$OUT/silicon-test.elf" \
   "$OUT/boot.o" "$OUT/harness.o" "$OUT/lean_rt.o" \
   "$ROOT/build/lean_silicon_demo.o" "$ROOT/build/lean_silicon_boxed.o" \
+  "$ROOT/build/lean_silicon_zerocopy_prod.o" "$ROOT/build/lean_silicon_zerocopy_cons.o" \
   "${EXTRA_OBJS[@]+"${EXTRA_OBJS[@]}"}"
 
 set +e

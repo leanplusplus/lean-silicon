@@ -176,6 +176,8 @@ private structure ArmFrameLayout where
   slotOffsets : Array (Nat × Nat × Nat × Bool)
   hfaParamOffsets : Array (Nat × Nat × Nat)
   hfaCallRetOffsets : Array (Nat × Nat × Nat × Nat)
+  sretSaveOffset? : Option Nat := none
+  structCallRetOffsets : Array (Nat × Nat × Nat) := #[]
   frameAboveFP : Nat
   totalFrame : Nat
   deriving Repr
@@ -249,10 +251,29 @@ private def buildFrameLayout (fn : LowIR.Func) (alloc fpAlloc : AllocResult) (fp
         cursor := ((cursor + 7) / 8) * 8
         hfaCallRetOffsets := hfaCallRetOffsets.push (b.id, ii, cursor, retHfa)
         cursor := cursor + hfaF64Bytes retHfa
+  let mut sretSaveOffset? : Option Nat := none
+  if let .cStructRet sz hfaKind _ _ _ := fn.retTy then
+    if hfaKind == 0 && sz > 16 then
+      cursor := ((cursor + 7) / 8) * 8
+      sretSaveOffset? := some cursor
+      cursor := cursor + 8
+  let mut structCallRetOffsets : Array (Nat × Nat × Nat) := #[]
+  for b in fn.blocks do
+    for ii in [0 : b.instrs.size] do
+      let structRetSz? : Option Nat := match b.instrs[ii]! with
+        | .call _ _ _ _ (.cStructRet sz _ _ _ _) => some sz
+        | .callIndirect _ _ _ _ (.cStructRet sz _ _ _ _) => some sz
+        | _ => none
+      if let some sz := structRetSz? then
+        let slotSz := ((max sz 16 + 7) / 8) * 8
+        cursor := ((cursor + 7) / 8) * 8
+        structCallRetOffsets := structCallRetOffsets.push (b.id, ii, cursor)
+        cursor := cursor + slotSz
   let frameAboveFP := align16 cursor
   let totalFrame := outArgBytes + frameAboveFP
   return { outArgBytes, calleeOffsets, fpCalleeOffsets, spillBase, fpSpillBase, slotOffsets,
-           hfaParamOffsets, hfaCallRetOffsets, frameAboveFP, totalFrame }
+           hfaParamOffsets, hfaCallRetOffsets, sretSaveOffset?, structCallRetOffsets,
+           frameAboveFP, totalFrame }
 
 private def hfaParamOffsetOf (fl : ArmFrameLayout) (paramIdx : Nat) : Nat :=
   match fl.hfaParamOffsets.find? (·.1 == paramIdx) with
@@ -262,6 +283,11 @@ private def hfaParamOffsetOf (fl : ArmFrameLayout) (paramIdx : Nat) : Nat :=
 private def hfaCallRetOffsetOf (fl : ArmFrameLayout) (bid ii : Nat) : Nat :=
   match fl.hfaCallRetOffsets.find? (fun e => e.1 == bid && e.2.1 == ii) with
   | some (_, _, off, _) => off
+  | none => fl.spillBase
+
+private def structCallRetOffsetOf (fl : ArmFrameLayout) (bid ii : Nat) : Nat :=
+  match fl.structCallRetOffsets.find? (fun e => e.1 == bid && e.2.1 == ii) with
+  | some (_, _, off) => off
   | none => fl.spillBase
 
 private def spillOffsetOf (fl : ArmFrameLayout) (slot : Nat) : Int :=
@@ -448,6 +474,12 @@ private def emitUnOp (op : UnOp) (dst src : Reg) : Array ArmItem :=
   | .sext .w16 => #[.instr (.bitfield .W64 .SBFM dst src 0 15)]
   | .sext .w32 | .sext .f32 => #[.instr (.bitfield .W64 .SBFM dst src 0 31)]
   | .sext .w64 | .sext .f64 => if dst == src then #[] else #[.instr (movReg dst src)]
+  | .bswap16 => #[
+      .instr (.dataProc1 .W32 .REV16 dst src),
+      .instr (.bitfield .W64 .UBFM dst dst 0 15)
+    ]
+  | .bswap32 => #[.instr (.dataProc1 .W32 .REV dst src)]
+  | .bswap64 => #[.instr (.dataProc1 .W64 .REV dst src)]
   | _ => #[]
 
 private def emitMemZero (baseReg : Reg) (sizeBytes : Nat) (baseOff : Int := 0) : Array ArmItem := Id.run do
@@ -464,15 +496,49 @@ private def emitEpilogue (fn : LowIR.Func) (fl : ArmFrameLayout)
     (retVal : Option LowIR.VReg) (alloc fpAlloc : AllocResult) (fpVRegs : Array Bool) : Array ArmItem := Id.run do
   let mut out : Array ArmItem := #[]
   if let some rv := retVal then
-    let retHfa := fn.retTy.hfaCount
-    if retHfa > 0 then
+    match fn.retTy with
+    | .cStructRet sz hfaKind hfaCount _ _ =>
       out := out ++ loadLoc fl scratch0 (alloc.locOf rv)
-      for k in [0 : min retHfa hfaReturnRegs.size] do
-        out := out ++ loadSimdMem .D64 hfaReturnRegs[k]! scratch0 (Int.ofNat (k * 8)) scratch3
-    else if fn.retTy.isFloat || fpVRegs.getD rv false then
-      out := out ++ loadFpLoc fl 0#5 (fpAlloc.locOf rv)
-    else
-      out := out ++ loadLoc fl .x0 (alloc.locOf rv)
+      if hfaKind == 2 then
+        for k in [0 : min hfaCount hfaReturnRegs.size] do
+          out := out ++ loadSimdMem .D64 hfaReturnRegs[k]! scratch0 (Int.ofNat (k * 8)) scratch3
+      else if hfaKind == 1 then
+        for k in [0 : min hfaCount hfaReturnRegs.size] do
+          out := out ++ loadSimdMem .S32 hfaReturnRegs[k]! scratch0 (Int.ofNat (k * 4)) scratch3
+      else if sz <= 8 then
+        out := out ++ loadMem .X64 .x0 scratch0 0 scratch3
+      else if sz <= 16 then
+        out := out ++ loadMem .X64 .x0 scratch0 0 scratch3
+        out := out ++ loadMem .X64 .x1 scratch0 8 scratch3
+      else
+        let sretOff := fl.sretSaveOffset?.getD fl.spillBase
+        out := out ++ loadMem .X64 scratch1 .fp (Int.ofNat sretOff) scratch3
+        let mut off : Nat := 0
+        while off + 8 <= sz do
+          out := out ++ loadMem .X64 scratch2 scratch0 (Int.ofNat off) scratch3
+          out := out ++ storeMem .X64 scratch2 scratch1 (Int.ofNat off) scratch3
+          off := off + 8
+        if off + 4 <= sz then
+          out := out ++ loadMem .W32 scratch2 scratch0 (Int.ofNat off) scratch3
+          out := out ++ storeMem .W32 scratch2 scratch1 (Int.ofNat off) scratch3
+          off := off + 4
+        if off + 2 <= sz then
+          out := out ++ loadMem .H16 scratch2 scratch0 (Int.ofNat off) scratch3
+          out := out ++ storeMem .H16 scratch2 scratch1 (Int.ofNat off) scratch3
+          off := off + 2
+        if off < sz then
+          out := out ++ loadMem .B8 scratch2 scratch0 (Int.ofNat off) scratch3
+          out := out ++ storeMem .B8 scratch2 scratch1 (Int.ofNat off) scratch3
+    | _ =>
+      let retHfa := fn.retTy.hfaCount
+      if retHfa > 0 then
+        out := out ++ loadLoc fl scratch0 (alloc.locOf rv)
+        for k in [0 : min retHfa hfaReturnRegs.size] do
+          out := out ++ loadSimdMem .D64 hfaReturnRegs[k]! scratch0 (Int.ofNat (k * 8)) scratch3
+      else if fn.retTy.isFloat || fpVRegs.getD rv false then
+        out := out ++ loadFpLoc fl 0#5 (fpAlloc.locOf rv)
+      else
+        out := out ++ loadLoc fl .x0 (alloc.locOf rv)
   if fn.secret then
     -- Zero any outgoing stack-argument area `[sp .. sp + outArgBytes)` if present
     let outWords := fl.outArgBytes / 8
@@ -582,6 +648,8 @@ def lowerArmFunc (fn : LowIR.Func) (arch : ArmArch := .lse) : LoweredArmFunc := 
       ++ storeMem .X64 .fp scratch2 0 scratch3
       ++ storeMem .X64 .lr scratch2 8 scratch3
   out := out ++ addSubImmOrReg false .fp .sp fl.outArgBytes scratch3
+  if let some sretOff := fl.sretSaveOffset? then
+    out := out ++ storeMem .X64 .x8 .fp (Int.ofNat sretOff) scratch3
   for (r, off) in fl.calleeOffsets do
     out := out ++ storeMem .X64 r .fp (Int.ofNat off) scratch3
   for (vr, off) in fl.fpCalleeOffsets do
@@ -1055,19 +1123,40 @@ def lowerArmFunc (fn : LowIR.Func) (arch : ArmArch := .lse) : LoweredArmFunc := 
               out := out ++ loadSimdMem .D64 fpScratch0 scratch0 (Int.ofNat (k * 8)) scratch3
               out := out ++ storeSimdMem .D64 fpScratch0 .sp (Int.ofNat ((stStart + k) * 8)) scratch3
         out := out ++ emitParallelMoves callMoves
+        if let .cStructRet sz hfaKind _ _ _ := retTy then
+          if hfaKind == 0 && sz > 16 then
+            let off := structCallRetOffsetOf fl blk.id ii
+            out := out ++ addSubImmOrReg false .x8 .fp off scratch3
         out := out.push (.blSym sym)
         if let some dst := dst? then
-          let retHfa := retTy.hfaCount
-          if retHfa > 0 then
-            let off := hfaCallRetOffsetOf fl blk.id ii
-            for k in [0 : min retHfa hfaReturnRegs.size] do
-              out := out ++ storeSimdMem .D64 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 8)) scratch3
+          match retTy with
+          | .cStructRet sz hfaKind hfaCount _ _ =>
+            let off := structCallRetOffsetOf fl blk.id ii
+            if hfaKind == 2 then
+              for k in [0 : min hfaCount hfaReturnRegs.size] do
+                out := out ++ storeSimdMem .D64 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 8)) scratch3
+            else if hfaKind == 1 then
+              for k in [0 : min hfaCount hfaReturnRegs.size] do
+                out := out ++ storeSimdMem .S32 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 4)) scratch3
+            else if sz <= 8 then
+              out := out ++ storeMem .X64 .x0 .fp (Int.ofNat off) scratch3
+            else if sz <= 16 then
+              out := out ++ storeMem .X64 .x0 .fp (Int.ofNat off) scratch3
+              out := out ++ storeMem .X64 .x1 .fp (Int.ofNat (off + 8)) scratch3
             out := out ++ addSubImmOrReg false scratch0 .fp off scratch3
               ++ storeLoc fl (alloc.locOf dst) scratch0
-          else if retTy.isFloat then
-            out := out ++ storeFpLoc fl (fpAlloc.locOf dst) 0#5
-          else
-            out := out ++ storeLoc fl (alloc.locOf dst) .x0
+          | _ =>
+            let retHfa := retTy.hfaCount
+            if retHfa > 0 then
+              let off := hfaCallRetOffsetOf fl blk.id ii
+              for k in [0 : min retHfa hfaReturnRegs.size] do
+                out := out ++ storeSimdMem .D64 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 8)) scratch3
+              out := out ++ addSubImmOrReg false scratch0 .fp off scratch3
+                ++ storeLoc fl (alloc.locOf dst) scratch0
+            else if retTy.isFloat then
+              out := out ++ storeFpLoc fl (fpAlloc.locOf dst) 0#5
+            else
+              out := out ++ storeLoc fl (alloc.locOf dst) .x0
       | .callIndirect dst? fnPtr args argTys retTy =>
         if fastOpt then
           if let some d := dst? then blkConsts := blkConsts.erase d
@@ -1115,19 +1204,40 @@ def lowerArmFunc (fn : LowIR.Func) (arch : ArmArch := .lse) : LoweredArmFunc := 
               out := out ++ loadSimdMem .D64 fpScratch0 scratch0 (Int.ofNat (k * 8)) scratch3
               out := out ++ storeSimdMem .D64 fpScratch0 .sp (Int.ofNat ((stStart + k) * 8)) scratch3
         out := out ++ emitParallelMoves callMoves
+        if let .cStructRet sz hfaKind _ _ _ := retTy then
+          if hfaKind == 0 && sz > 16 then
+            let off := structCallRetOffsetOf fl blk.id ii
+            out := out ++ addSubImmOrReg false .x8 .fp off scratch3
         out := out.push (.instr (.blr callTargetScratch))
         if let some dst := dst? then
-          let retHfa := retTy.hfaCount
-          if retHfa > 0 then
-            let off := hfaCallRetOffsetOf fl blk.id ii
-            for k in [0 : min retHfa hfaReturnRegs.size] do
-              out := out ++ storeSimdMem .D64 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 8)) scratch3
+          match retTy with
+          | .cStructRet sz hfaKind hfaCount _ _ =>
+            let off := structCallRetOffsetOf fl blk.id ii
+            if hfaKind == 2 then
+              for k in [0 : min hfaCount hfaReturnRegs.size] do
+                out := out ++ storeSimdMem .D64 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 8)) scratch3
+            else if hfaKind == 1 then
+              for k in [0 : min hfaCount hfaReturnRegs.size] do
+                out := out ++ storeSimdMem .S32 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 4)) scratch3
+            else if sz <= 8 then
+              out := out ++ storeMem .X64 .x0 .fp (Int.ofNat off) scratch3
+            else if sz <= 16 then
+              out := out ++ storeMem .X64 .x0 .fp (Int.ofNat off) scratch3
+              out := out ++ storeMem .X64 .x1 .fp (Int.ofNat (off + 8)) scratch3
             out := out ++ addSubImmOrReg false scratch0 .fp off scratch3
               ++ storeLoc fl (alloc.locOf dst) scratch0
-          else if retTy.isFloat then
-            out := out ++ storeFpLoc fl (fpAlloc.locOf dst) 0#5
-          else
-            out := out ++ storeLoc fl (alloc.locOf dst) .x0
+          | _ =>
+            let retHfa := retTy.hfaCount
+            if retHfa > 0 then
+              let off := hfaCallRetOffsetOf fl blk.id ii
+              for k in [0 : min retHfa hfaReturnRegs.size] do
+                out := out ++ storeSimdMem .D64 hfaReturnRegs[k]! .fp (Int.ofNat (off + k * 8)) scratch3
+              out := out ++ addSubImmOrReg false scratch0 .fp off scratch3
+                ++ storeLoc fl (alloc.locOf dst) scratch0
+            else if retTy.isFloat then
+              out := out ++ storeFpLoc fl (fpAlloc.locOf dst) 0#5
+            else
+              out := out ++ storeLoc fl (alloc.locOf dst) .x0
 
     -- Block terminator
     let emitEdgeMoves (tgt : BlockId) (args : Array LowIR.VReg) : Array ArmItem := Id.run do

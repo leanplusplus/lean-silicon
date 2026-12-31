@@ -1931,6 +1931,538 @@ private def testArmv80Gate : IO Unit := do
   let _ ← unwrapArm (compileArmFunc ditFn)
   IO.println s!"  [ARMV80-GATE] {rejected.size} post-v8.0 encodings, SB and MRS DIT rejected, v8.0 forms accepted"
 
+/-- End-to-end Lean++ v4.38.0-lnpp.4 zero-copy & `UnboxScalars` verification suite:
+    1. Cross-module `--no-boxed` Zero-C (`ZeroCopyProducer` -> `ZeroCopyConsumer`):
+       - `Init.System.Volatile` (`load8..64`, `store8..64`, `fence`, `cpuPause`, non-CSE/non-DCE, CT rejection)
+       - `Init.Data.MutByteSlice` (LE & BE 8/16/32/64 + unaligned + OOB clamping + `zeroRange` inline loop,
+         hardware `BSWAP` on x86-64 and `REV16`/`REV` on ARM64 LSE & ARMv8.0-A, 0 external calls)
+       - `@* Init.Data.DmaBuf` (`fromPa`, `pa`, `asSlice`, `intoPa` via `"(#1)"` -> `.copy`, `Option (@* DmaBuf)`)
+       - `unboxReturnExt` `<sym>___unbox`: 2-tuple (`UInt16 × Bool` pure & `BaseIO`), `Option UInt32`,
+         `Option (UInt64 × USize)` (24B `sret`/`x8`), `ByteSpan` (2x `USize`), mixed `UInt32 × Float`
+         (SysV `rax`+`xmm0`), depth-2 4-`Float` `CGRect` (ARM64 HFA `d0..d3` / SysV `sret`),
+         12-`UInt64` `Point12` (96B `sret`/`x8`), and 16-`UInt32` `Block16` (`16 == maxUnboxFields`, 64B `sret`/`x8`),
+         asserting 0 `lean_alloc_*` / 0 `lean_box_*` / 0 unresolved `@[extern]` calls!
+    2. Boxed `ZeroCopyBoxedTest` module:
+       - Full `Init.Data.ByteSpan` API (`whole`, `slice`, `drop`, `take`, `take?`, `getU8..64{LE,BE}`,
+         `readU8..64{LE,BE}?`, `readU16BEAt?` + `ScalarizeLoops` `while` loop, `eqBytes`) with 0 heap allocations!
+       - Thin `<sym>` boxed ABI wrapper execution via higher-order closure + `@[secret]` `@*` cell non-unboxing audit. -/
+private unsafe def testZeroCopyAndUnboxSuite (arch : ArmArch := .lse) : IO Unit := do
+  IO.println s!"=== Zero-Copy Systems & UnboxScalars Suite (arch={repr arch}) ==="
+  if !LeanSilicon.Frontend.LeanCompat.hasUnboxScalarsSupport then
+    throw <| IO.userError "EXPECTED LeanCompat.hasUnboxScalarsSupport == true on v4.38.0-lnpp.4!"
+
+  let prodSrc :=
+    "import Init.System.Volatile\n" ++
+    "import Init.Data.MutByteSlice\n" ++
+    "import Init.Data.DmaBuf\n" ++
+    "import Init.Data.ByteSpan\n\n" ++
+    "namespace ZeroCopyProducer\n\n" ++
+    "structure CGPoint where\n  x : Float\n  y : Float\n\n" ++
+    "structure CGSize where\n  w : Float\n  h : Float\n\n" ++
+    "structure CGRect where\n  origin : CGPoint\n  size : CGSize\n\n" ++
+    "structure Point12 where\n" ++
+    "  x0 : UInt64\n  x1 : UInt64\n  x2 : UInt64\n  x3 : UInt64\n" ++
+    "  y0 : UInt64\n  y1 : UInt64\n  y2 : UInt64\n  y3 : UInt64\n" ++
+    "  z0 : UInt64\n  z1 : UInt64\n  z2 : UInt64\n  z3 : UInt64\n\n" ++
+    "structure Block16 where\n" ++
+    "  w0 : UInt32\n  w1 : UInt32\n  w2 : UInt32\n  w3 : UInt32\n" ++
+    "  w4 : UInt32\n  w5 : UInt32\n  w6 : UInt32\n  w7 : UInt32\n" ++
+    "  w8 : UInt32\n  w9 : UInt32\n  w10 : UInt32\n  w11 : UInt32\n" ++
+    "  w12 : UInt32\n  w13 : UInt32\n  w14 : UInt32\n  w15 : UInt32\n\n" ++
+    "@[noinline] def directLoadU16BE (addr : UInt64) : BaseIO UInt16 := MutByteSlice.rawLoadU16BE addr\n" ++
+    "@[noinline] def directLoadU32BE (addr : UInt64) : BaseIO UInt32 := MutByteSlice.rawLoadU32BE addr\n" ++
+    "@[noinline] def directLoadU64BE (addr : UInt64) : BaseIO UInt64 := MutByteSlice.rawLoadU64BE addr\n" ++
+    "@[noinline] def directStoreU16BE (addr : UInt64) (v : UInt16) : BaseIO Unit := MutByteSlice.rawStoreU16BE addr v\n" ++
+    "@[noinline] def directStoreU32BE (addr : UInt64) (v : UInt32) : BaseIO Unit := MutByteSlice.rawStoreU32BE addr v\n" ++
+    "@[noinline] def directStoreU64BE (addr : UInt64) (v : UInt64) : BaseIO Unit := MutByteSlice.rawStoreU64BE addr v\n" ++
+    "@[noinline] def directDmaRoundtrip (pa : UInt64) : BaseIO UInt64 := do\n" ++
+    "  let d ← DmaBuf.fromPa pa\n" ++
+    "  let p := d.pa\n" ++
+    "  return (p ^^^ d.intoPa) + p\n\n" ++
+    "@[noinline] def directVolatileOps (base : UInt64) : BaseIO UInt64 := do\n" ++
+    "  Volatile.store8 base 0x5A\n" ++
+    "  Volatile.store16 (base + 2) 0x1234\n" ++
+    "  Volatile.store32 (base + 4) 0x89ABCDEF\n" ++
+    "  Volatile.store64 (base + 8) 0x0123456789ABCDEF\n" ++
+    "  Volatile.fence\n" ++
+    "  Volatile.cpuPause\n" ++
+    "  let a ← Volatile.load8 base\n" ++
+    "  let b ← Volatile.load8 base\n" ++
+    "  let _dead ← Volatile.load32 (base + 4)\n" ++
+    "  let c ← Volatile.load16 (base + 2)\n" ++
+    "  let d ← Volatile.load32 (base + 4)\n" ++
+    "  let e ← Volatile.load64 (base + 8)\n" ++
+    "  if a == 0x5A && b == 0x5A && c == 0x1234 && d == 0x89ABCDEF && e == 0x0123456789ABCDEF then\n" ++
+    "    return 1\n" ++
+    "  else\n" ++
+    "    return 0\n\n" ++
+    "@[noinline] def stepU16Bool (x : UInt16) (flag : Bool) : UInt16 × Bool :=\n" ++
+    "  (x + (if flag then (7 : UInt16) else (3 : UInt16)), !flag)\n\n" ++
+    "@[noinline] def ioStepU16Bool (addr : UInt64) (x : UInt16) : BaseIO (UInt16 × Bool) := do\n" ++
+    "  Volatile.store16 addr x\n" ++
+    "  Volatile.fence\n" ++
+    "  let r ← Volatile.load16 addr\n" ++
+    "  return (r + 5, r == x)\n\n" ++
+    "@[noinline] def probeU32? (addr : UInt64) : BaseIO (Option UInt32) := do\n" ++
+    "  let v ← Volatile.load32 addr\n" ++
+    "  Volatile.cpuPause\n" ++
+    "  if v == 0xFFFFFFFF then return none else return some (v ^^^ 0xA5A55A5A)\n\n" ++
+    "@[noinline] def nextWord64At? (base : UInt64) (len : UInt32) (pos : USize) : BaseIO (Option (UInt64 × USize)) := do\n" ++
+    "  let s := MutByteSlice.fromRawAddr base len\n" ++
+    "  if pos.toUInt64 + 8 ≤ s.size.toUInt64 then\n" ++
+    "    let v ← s.getU64BE pos.toUInt32\n" ++
+    "    return some (v, pos + 8)\n" ++
+    "  else\n" ++
+    "    return none\n\n" ++
+    "@[noinline] def trimSpan (off len trim : USize) : ByteSpan :=\n" ++
+    "  let s : ByteSpan := { off := off, len := len }\n" ++
+    "  s.slice trim (if len > trim * 2 then len - trim * 2 else 0)\n\n" ++
+    "@[noinline] def tagAndScale (tag : UInt32) (v scale addend : Float) : UInt32 × Float :=\n" ++
+    "  (tag + 9, v * scale + addend)\n\n" ++
+    "@[noinline] def mkInsetRect (x y w h dx dy : Float) : CGRect :=\n" ++
+    "  { origin := { x := x + dx, y := y + dy },\n" ++
+    "    size := { w := w - (dx + dx), h := h - (dy + dy) } }\n\n" ++
+    "@[noinline] def mkPoint12 (seed : UInt64) : Point12 :=\n" ++
+    "  { x0 := seed + 1,  x1 := seed + 2,  x2 := seed + 3,  x3 := seed + 4,\n" ++
+    "    y0 := seed + 5,  y1 := seed + 6,  y2 := seed + 7,  y3 := seed + 8,\n" ++
+    "    z0 := seed + 9,  z1 := seed + 10, z2 := seed + 11, z3 := seed + 12 }\n\n" ++
+    "@[noinline] def mkBlock16 (s : UInt32) : Block16 :=\n" ++
+    "  { w0  := s ^^^ 0x01010101, w1  := s + 1,  w2  := s + 2,  w3  := s + 3,\n" ++
+    "    w4  := s + 4,            w5  := s + 5,  w6  := s + 6,  w7  := s + 7,\n" ++
+    "    w8  := s + 8,            w9  := s + 9,  w10 := s + 10, w11 := s + 11,\n" ++
+    "    w12 := s + 12,           w13 := s + 13, w14 := s + 14, w15 := s ^^^ 0x80000001 }\n\n" ++
+    "@[noinline] def tryAcquireDma (pa : UInt64) (ok : Bool) : BaseIO (Option (@* DmaBuf)) := do\n" ++
+    "  if ok then\n" ++
+    "    let d ← DmaBuf.fromPa pa\n" ++
+    "    return some d\n" ++
+    "  else\n" ++
+    "    return none\n\n" ++
+    "end ZeroCopyProducer\n"
+
+  let consSrc :=
+    "import ZeroCopyProducer\n\n" ++
+    "namespace ZeroCopyConsumer\n" ++
+    "open ZeroCopyProducer\n\n" ++
+    "@[export zc_noboxed_suite, noinline]\n" ++
+    "def runZeroC (bufAddr seed : UInt64) : BaseIO UInt64 := do\n" ++
+    "  -- 1. Volatile MMIO loads/stores/fence/cpuPause + direct DmaBuf zero-cost copy\n" ++
+    "  let vok ← directVolatileOps bufAddr\n" ++
+    "  if vok != 1 then return 0xBAD00001\n" ++
+    "  let dmaRt ← directDmaRoundtrip (bufAddr + 16)\n" ++
+    "  if dmaRt != bufAddr + 16 then return 0xBAD00002\n" ++
+    "  -- 2. Cross-module 2-tuple (UInt16 × Bool) pure + BaseIO + ScalarizeLoops `while`\n" ++
+    "  let mut i : USize := 0\n" ++
+    "  let mut cur : UInt16 := 10 + seed.toUInt16\n" ++
+    "  let mut fl : Bool := true\n" ++
+    "  while i < 4 do\n" ++
+    "    let (nx, nf) := stepU16Bool cur fl\n" ++
+    "    cur := nx + 1\n" ++
+    "    fl := nf\n" ++
+    "    i := i + 1\n" ++
+    "  let (ioV, ioOk) ← ioStepU16Bool (bufAddr + 2) cur\n" ++
+    "  if cur != 34 || !fl || ioV != 39 || !ioOk then return 0xBAD00003\n" ++
+    "  -- 3. Cross-module `Option UInt32` (`probeU32?`)\n" ++
+    "  Volatile.store32 (bufAddr + 4) 0xFFFFFFFF\n" ++
+    "  if (← probeU32? (bufAddr + 4)).isSome then return 0xBAD00004\n" ++
+    "  Volatile.store32 (bufAddr + 4) 0x12345678\n" ++
+    "  match ← probeU32? (bufAddr + 4) with\n" ++
+    "  | none => return 0xBAD00005\n" ++
+    "  | some pv => if pv != 0xB7910C22 then return 0xBAD00006\n" ++
+    "  -- 4. `@* DmaBuf` (`Option (@* DmaBuf)`) + `MutByteSlice` (LE/BE 8..64, unaligned, OOB, `zeroRange`)\n" ++
+    "  match ← tryAcquireDma (bufAddr + 16) false with\n" ++
+    "  | some dBad => let _ := dBad.intoPa; return 0xBAD00007\n" ++
+    "  | none => pure ()\n" ++
+    "  let some dma ← tryAcquireDma (bufAddr + 16) true | return 0xBAD00008\n" ++
+    "  if dma.pa != bufAddr + 16 then\n" ++
+    "    let _ := dma.intoPa\n" ++
+    "    return 0xBAD00009\n" ++
+    "  let s := dma.asSlice 80\n" ++
+    "  s.setU8 7 0xCD\n" ++
+    "  s.setU64LE 8 0xFFFFFFFFFFFFFFFF\n" ++
+    "  s.setU32LE 16 0xFFFFFFFF\n" ++
+    "  s.setU8 20 0xEF\n" ++
+    "  s.zeroRange 8 12\n" ++
+    "  if (← s.getU8 7) != 0xCD || (← s.getU64LE 8) != 0 || (← s.getU32LE 16) != 0 || (← s.getU8 20) != 0xEF then\n" ++
+    "    let _ := dma.intoPa\n" ++
+    "    return 0xBAD0000A\n" ++
+    "  s.setU16LE 21 0x1122\n" ++
+    "  s.setU16BE 23 0x3344\n" ++
+    "  s.setU32LE 25 0x01020304\n" ++
+    "  s.setU32BE 29 0xA1B2C3D4\n" ++
+    "  s.setU64LE 33 0x0102030405060708\n" ++
+    "  s.setU64BE 41 0x1122334455667788\n" ++
+    "  let okEnd :=\n" ++
+    "    (← s.getU16LE 21) == 0x1122 && (← s.getU16BE 21) == 0x2211 &&\n" ++
+    "    (← s.getU16BE 23) == 0x3344 && (← s.getU16LE 23) == 0x4433 &&\n" ++
+    "    (← s.getU32LE 25) == 0x01020304 && (← s.getU32BE 25) == 0x04030201 &&\n" ++
+    "    (← s.getU32BE 29) == 0xA1B2C3D4 && (← s.getU32LE 29) == 0xD4C3B2A1 &&\n" ++
+    "    (← s.getU64LE 33) == 0x0102030405060708 && (← s.getU64BE 33) == 0x0807060504030201 &&\n" ++
+    "    (← s.getU64BE 41) == 0x1122334455667788 && (← s.getU64LE 41) == 0x8877665544332211\n" ++
+    "  if !okEnd then\n" ++
+    "    let _ := dma.intoPa\n" ++
+    "    return 0xBAD0000B\n" ++
+    "  -- Also exercise direct BE load/store single-block kernels\n" ++
+    "  directStoreU16BE (bufAddr + 96) 0xCAFE\n" ++
+    "  directStoreU32BE (bufAddr + 100) 0xDEADBEEF\n" ++
+    "  directStoreU64BE (bufAddr + 104) 0x0123456789ABCDEF\n" ++
+    "  if (← directLoadU16BE (bufAddr + 96)) != 0xCAFE ||\n" ++
+    "     (← directLoadU32BE (bufAddr + 100)) != 0xDEADBEEF ||\n" ++
+    "     (← directLoadU64BE (bufAddr + 104)) != 0x0123456789ABCDEF then\n" ++
+    "    let _ := dma.intoPa\n" ++
+    "    return 0xBAD0000C\n" ++
+    "  -- OOB clamping on `s` (`len = 80`)\n" ++
+    "  s.setU8 79 0x7E\n" ++
+    "  s.setU64BE 76 0x9999999999999999\n" ++
+    "  s.setU32LE 78 0x88888888\n" ++
+    "  if (← s.getU8 79) != 0x7E || (← s.getU8 80) != 0 || (← s.getU16BE 79) != 0 ||\n" ++
+    "     (← s.getU32LE 77) != 0 || (← s.getU64BE 73) != 0 then\n" ++
+    "    let _ := dma.intoPa\n" ++
+    "    return 0xBAD0000D\n" ++
+    "  -- 5. Cross-module `Option (UInt64 × USize)` (`24B` sret / x8) inside `while` loop\n" ++
+    "  s.setU64BE 48 0x1000000000000001\n" ++
+    "  s.setU64BE 56 0x2000000000000002\n" ++
+    "  s.setU64BE 64 0x3000000000000003\n" ++
+    "  let mut pos : USize := 0\n" ++
+    "  let mut wSum : UInt64 := 0\n" ++
+    "  while pos < 32 do\n" ++
+    "    match ← nextWord64At? (bufAddr + 64) 24 pos with\n" ++
+    "    | none => break\n" ++
+    "    | some (w, nextPos) =>\n" ++
+    "      wSum := wSum + w\n" ++
+    "      pos := nextPos\n" ++
+    "  let finalPa := dma.intoPa\n" ++
+    "  if finalPa != bufAddr + 16 || pos != 24 || wSum != 0x6000000000000006 then\n" ++
+    "    return 0xBAD0000E\n" ++
+    "  -- 6. Cross-module `ByteSpan` (2x USize)\n" ++
+    "  let sp := trimSpan (10 + seed.toUSize) 50 6\n" ++
+    "  if sp.off != 16 || sp.len != 38 then return 0xBAD0000F\n" ++
+    "  -- 7. Cross-module mixed `UInt32 × Float` + depth-2 4-`Float` `CGRect` (0 closed-term globals)\n" ++
+    "  let q4 := (seed + 4).toFloat\n" ++
+    "  let (tg, sc) := tagAndScale (33 + seed.toUInt32) ((seed + 16).toFloat / q4) ((seed + 6).toFloat / q4) ((seed + 1).toFloat / q4)\n" ++
+    "  if tg != 42 || sc.toUInt64 != 6 || ((sc * q4).toUInt64) != 25 then return 0xBAD00010\n" ++
+    "  let rect := mkInsetRect ((seed + 40).toFloat / q4) ((seed + 80).toFloat / q4)\n" ++
+    "                ((seed + 400).toFloat / q4) ((seed + 200).toFloat / q4)\n" ++
+    "                ((seed + 10).toFloat / q4) ((seed + 6).toFloat / q4)\n" ++
+    "  let rx2 := (rect.origin.x * q4).toUInt64\n" ++
+    "  let ry2 := (rect.origin.y * q4).toUInt64\n" ++
+    "  let rw := rect.size.w.toUInt64\n" ++
+    "  let rh := rect.size.h.toUInt64\n" ++
+    "  if rx2 != 50 || ry2 != 86 || rw != 95 || rh != 47 then return 0xBAD00011\n" ++
+    "  -- 8. Cross-module 12-`UInt64` `Point12` (96B) & 16-`UInt32` `Block16` (16 == maxUnboxFields, 64B)\n" ++
+    "  let pt := mkPoint12 (100 + seed)\n" ++
+    "  let ptSum := pt.x0 + pt.x1 + pt.x2 + pt.x3 + pt.y0 + pt.y1 + pt.y2 + pt.y3 + pt.z0 + pt.z1 + pt.z2 + pt.z3\n" ++
+    "  if pt.x0 != 101 || pt.z3 != 112 || ptSum != 1278 then return 0xBAD00012\n" ++
+    "  let blk := mkBlock16 (0x10 + seed.toUInt32)\n" ++
+    "  if blk.w0 != (0x10 ^^^ 0x01010101) || blk.w1 != 0x11 || blk.w7 != 0x17 ||\n" ++
+    "     blk.w14 != 0x1E || blk.w15 != (0x10 ^^^ 0x80000001) then\n" ++
+    "    return 0xBAD00013\n" ++
+    "  return 0x5A435F4F4B5F3234\n\n" ++
+    "end ZeroCopyConsumer\n"
+
+  enableInitializersExecution
+  let zcTmpDir : System.FilePath := "build/zc_tmp"
+  IO.FS.createDirAll zcTmpDir
+  searchPathRef.modify fun sp =>
+    if sp.contains zcTmpDir then sp else zcTmpDir :: sp
+  let frontendOpts := Elab.async.set {} false
+
+  let some prodEnv ← Elab.runFrontend prodSrc frontendOpts "ZeroCopyProducer.lean" `ZeroCopyProducer
+    | throw <| IO.userError "Elab.runFrontend failed for ZeroCopyProducer"
+  Lean.writeModule prodEnv (zcTmpDir / "ZeroCopyProducer.olean")
+
+  enableInitializersExecution
+  let some consEnv ← Elab.runFrontend consSrc frontendOpts "ZeroCopyConsumer.lean" `ZeroCopyConsumer
+    | throw <| IO.userError "Elab.runFrontend failed for ZeroCopyConsumer"
+
+  let prodMod ← runCore prodEnv do
+    match ← compileCurrentModuleToLowIR `ZeroCopyProducer #[] (emitInit := false) (emitMain := false) (skipBoxed := true) with
+    | .ok m => return m
+    | .error e => throwError "compileCurrentModuleToLowIR(ZeroCopyProducer) failed: {e}"
+  let consMod ← runCore consEnv do
+    match ← compileCurrentModuleToLowIR `ZeroCopyConsumer #[] (emitInit := false) (emitMain := false) (skipBoxed := true) with
+    | .ok m => return m
+    | .error e => throwError "compileCurrentModuleToLowIR(ZeroCopyConsumer) failed: {e}"
+
+  for (lbl, m) in #[("ZeroCopyProducer", prodMod), ("ZeroCopyConsumer", consMod)] do
+    let errs := checkModule m
+    if !errs.isEmpty then
+      throw <| IO.userError s!"LowIR.Check({lbl}) failed: {errs.map toString}"
+
+  -- Audit 1: Volatile Opt preservation (non-CSE/non-DCE) & LowIR.Check @[secret] rejection
+  let some volFn := prodMod.funcs.find? (·.name == "ZeroCopyProducer.directVolatileOps")
+    | throw <| IO.userError "missing ZeroCopyProducer.directVolatileOps in LowIR"
+  let optVol := LowIR.Opt.optFunc volFn
+  let vLoads := optVol.blocks.foldl (fun acc b => b.instrs.foldl (fun n i => match i with | .volatileLoad .. => n + 1 | _ => n) acc) 0
+  let vStores := optVol.blocks.foldl (fun acc b => b.instrs.foldl (fun n i => match i with | .volatileStore .. => n + 1 | _ => n) acc) 0
+  let vBarriers := optVol.blocks.foldl (fun acc b => b.instrs.foldl (fun n i => match i with | .memBarrier .full => n + 1 | _ => n) acc) 0
+  let vPauses := optVol.blocks.foldl (fun acc b => b.instrs.foldl (fun n i => match i with | .hwPause => n + 1 | _ => n) acc) 0
+  assertEq "Volatile Opt preserves all 6 volatileLoads (incl. dup + dead)" (UInt64.ofNat vLoads) 6
+  assertEq "Volatile Opt preserves all 4 volatileStores" (UInt64.ofNat vStores) 4
+  assertEq "Volatile Opt preserves full memBarrier" (UInt64.ofNat vBarriers) 1
+  assertEq "Volatile Opt preserves hwPause" (UInt64.ofNat vPauses) 1
+  if (LowIR.checkFunc { volFn with secret := true }).isEmpty then
+    throw <| IO.userError "LowIR.Check failed to reject Volatile.* inside @[secret] function!"
+
+  -- Audit 2: Zero-C `--no-boxed` purity across ALL functions in Producer & Consumer:
+  -- 0 `lean_alloc_*`, 0 `lean_box_*`, 0 `@[extern]` C calls, and Consumer calls ONLY `___unbox` / `direct*`!
+  let expectedUnboxSyms : Array String := #[
+    "l_ZeroCopyProducer_stepU16Bool___unbox",
+    "l_ZeroCopyProducer_ioStepU16Bool___unbox",
+    "l_ZeroCopyProducer_probeU32_x3f___unbox",
+    "l_ZeroCopyProducer_nextWord64At_x3f___unbox",
+    "l_ZeroCopyProducer_trimSpan___unbox",
+    "l_ZeroCopyProducer_tagAndScale___unbox",
+    "l_ZeroCopyProducer_mkInsetRect___unbox",
+    "l_ZeroCopyProducer_mkPoint12___unbox",
+    "l_ZeroCopyProducer_mkBlock16___unbox",
+    "l_ZeroCopyProducer_tryAcquireDma___unbox"
+  ]
+  for usym in expectedUnboxSyms do
+    let some ufn := prodMod.funcs.find? (·.symbol == usym)
+      | throw <| IO.userError s!"EXPECTED unboxed entrypoint {usym} in ZeroCopyProducer (got {prodMod.funcs.map (·.symbol)})"
+    let boxedSym := (usym.dropEnd "___unbox".length).toString
+    if prodMod.funcs.any (·.symbol == boxedSym) then
+      throw <| IO.userError s!"EXPECTED --no-boxed to omit unreferenced boxed wrapper {boxedSym}!"
+    if ufn.blocks.any (fun b => b.instrs.any Instr.isCall) then
+      throw <| IO.userError s!"EXPECTED 0 calls inside ZeroCopyProducer.{ufn.symbol}!"
+
+  for fn in prodMod.funcs ++ consMod.funcs do
+    for b in fn.blocks do
+      for ins in b.instrs do
+        if let .call _ sym _ _ _ := ins then
+          if sym.startsWith "lean_alloc" || sym.startsWith "lean_box" ||
+             sym.startsWith "lean_volatile" || sym.startsWith "lean_mut_byte_slice" ||
+             sym.startsWith "lean_dma_buf" then
+            throw <| IO.userError s!"FORBIDDEN runtime/extern call {sym} in Zero-C function {fn.name}!"
+  let some runZeroCFn := consMod.funcs.find? (·.symbol == "zc_noboxed_suite")
+    | throw <| IO.userError "missing zc_noboxed_suite in ZeroCopyConsumer"
+  for b in runZeroCFn.blocks do
+    for ins in b.instrs do
+      if let .call _ sym _ _ _ := ins then
+        if !(sym.endsWith "___unbox" || sym.startsWith "l_ZeroCopyProducer_direct") then
+          throw <| IO.userError s!"UNEXPECTED call {sym} in zc_noboxed_suite (expected only ___unbox / direct* Zero-C calls)!"
+
+  -- Compile Producer & Consumer to x86-64 (Rattle) and ARM64 (DeepMind) + audit hardware BSWAP / REV*
+  let compileX86All (m : LowIR.Module) : IO (Array EmittedFunc) := do
+    let mut out : Array EmittedFunc := #[]
+    for fn in m.funcs do
+      let ef ← match compileFunc fn with
+        | .ok e => pure e | .error e => throw <| IO.userError s!"x86 compile({fn.name}) failed: {e}"
+      let _ ← match checkEncodeRoundTrip ef with
+        | .ok n => pure n | .error e => throw <| IO.userError s!"x86 roundtrip({fn.name}) failed: {e}"
+      out := out.push ef
+    return out
+  let compileArmAll (m : LowIR.Module) : IO (Array EmittedArmFunc) := do
+    let mut out : Array EmittedArmFunc := #[]
+    for fn in m.funcs do
+      out := out.push (← unwrapArm (compileArmFunc fn arch))
+    return out
+
+  let prodX86 ← compileX86All prodMod
+  let consX86 ← compileX86All consMod
+  let prodArm ← compileArmAll prodMod
+  let consArm ← compileArmAll consMod
+
+  -- Audit hardware BSWAP on x86-64 and REV16 / REV W / REV X on ARM64 (LSE & ARMv8.0-A)
+  for (fnSym, is64, is16) in #[
+      ("l_ZeroCopyProducer_directLoadU16BE", false, true),
+      ("l_ZeroCopyProducer_directStoreU16BE", false, true),
+      ("l_ZeroCopyProducer_directLoadU32BE", false, false),
+      ("l_ZeroCopyProducer_directStoreU32BE", false, false),
+      ("l_ZeroCopyProducer_directLoadU64BE", true, false),
+      ("l_ZeroCopyProducer_directStoreU64BE", true, false)] do
+    let some xef := prodX86.find? (·.symbol == fnSym)
+      | throw <| IO.userError s!"missing x86 {fnSym}"
+    if !xef.relocs.isEmpty then
+      throw <| IO.userError s!"EXPECTED 0 x86 relocs in {fnSym}, got {xef.relocs.map (·.symbol)}"
+    let wantX86Sz : _root_.X86.Size16Up := if is64 then .b64 else .b32
+    let hasBswap := xef.insns.any fun ins =>
+      match ins.instr with
+      | .move (.bswap sz _) => sz == wantX86Sz
+      | _ => false
+    if !hasBswap then
+      throw <| IO.userError s!"EXPECTED hardware BSWAP ({repr wantX86Sz}) in x86 {fnSym}"
+    let some aef := prodArm.find? (·.symbol == fnSym)
+      | throw <| IO.userError s!"missing arm64 {fnSym}"
+    if !aef.relocs.isEmpty then
+      throw <| IO.userError s!"EXPECTED 0 arm64 relocs in {fnSym}, got {aef.relocs.map (·.symbol)}"
+    let hasRev := aef.insns.any fun ai =>
+      match ai.instr with
+      | .dataProc1 .W32 .REV16 _ _ => is16
+      | .dataProc1 .W32 .REV _ _   => !is64 && !is16
+      | .dataProc1 .W64 .REV _ _   => is64
+      | _ => false
+    if !hasRev then
+      throw <| IO.userError s!"EXPECTED hardware REV16/REV in arm64 {fnSym} (arch={repr arch})"
+
+  -- Write object files for native macOS & freestanding QEMU x86-64 / ARM64 (LSE + Cortex-A53) tests
+  if arch == .lse then
+    IO.FS.writeBinFile "build/lean_silicon_zerocopy_prod.o" (emitObject prodMod.globals prodX86)
+    IO.FS.writeBinFile "build/lean_silicon_zerocopy_cons.o" (emitObject consMod.globals consX86)
+  IO.FS.writeBinFile (armObjPath arch "lean_silicon_zerocopy_prod_arm64")
+    (emitArm64MachO prodMod.globals prodArm (.macos 14 0))
+  IO.FS.writeBinFile (armObjPath arch "lean_silicon_zerocopy_cons_arm64")
+    (emitArm64MachO consMod.globals consArm (.macos 14 0))
+  IO.FS.writeBinFile (armObjPath arch "lean_silicon_zerocopy_prod_arm64_elf")
+    (emitArm64Object prodMod.globals prodArm)
+  IO.FS.writeBinFile (armObjPath arch "lean_silicon_zerocopy_cons_arm64_elf")
+    (emitArm64Object consMod.globals consArm)
+
+  -- Execute linked Zero-C Producer + Consumer on Rattle x86-64 & DeepMind ARM64 formal simulators!
+  let xZc0 ← match linkForSim (prodMod.globals ++ consMod.globals) (prodX86 ++ consX86) with
+    | .ok s => pure s | .error e => throw <| IO.userError s!"x86 linkForSim(ZeroCopy) failed: {e}"
+  let aZc0 ← unwrapArm (linkArmForSim (prodMod.globals ++ consMod.globals) (prodArm ++ consArm))
+  let zcBufAddr : UInt64 := 0x690000
+  let dirty128 := ByteArray.mk (Array.replicate 128 0xCC)
+  let xZcSeed := { xZc0 with mem := LeanSilicon.Verify.BoxedSim.fmWriteBytes xZc0.mem zcBufAddr dirty128 }
+  let (xZcRes, xZcEnd, xZcSteps) ← match callSymOnX86 xZcSeed "zc_noboxed_suite" #[zcBufAddr, 0] 300000 with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 zc_noboxed_suite failed: {e}"
+  assertEq "x86 zc_noboxed_suite" xZcRes 0x5A435F4F4B5F3234
+  assertEq "x86 zc_noboxed_suite 0 heap allocs" (UInt64.ofNat xZcEnd.totalAllocs) 0
+  assertEq "x86 zc_noboxed_suite zeroRange mem[24..27]" (UInt64.ofNat (LeanSilicon.Verify.BoxedSim.fmReadU32LE xZcEnd.mem (zcBufAddr + 24))) 0
+
+  let aZcSeed := { aZc0 with mem := LeanSilicon.Verify.Arm64Sim.fmWriteBytes aZc0.mem zcBufAddr dirty128 }
+  let (aZcRes, _, aZcEnd, aZcSteps) ← unwrapArm (callSymOnArm64 aZcSeed "zc_noboxed_suite" #[zcBufAddr, 0] 300000)
+  assertEq s!"arm64({repr arch}) zc_noboxed_suite" aZcRes 0x5A435F4F4B5F3234
+  assertEq s!"arm64({repr arch}) zc_noboxed_suite 0 heap allocs" (UInt64.ofNat aZcEnd.totalAllocs) 0
+  assertEq s!"arm64({repr arch}) zc_noboxed_suite zeroRange mem[24..27]" (UInt64.ofNat (LeanSilicon.Verify.Arm64Sim.fmReadU32LE aZcEnd.mem (zcBufAddr + 24))) 0
+  IO.println s!"  [ZERO-C-SIM] cross-module --no-boxed (Volatile + MutByteSlice BSWAP/REV* + @* DmaBuf + 10 ___unbox shapes up to 16 leaves): PASS (x86={xZcSteps} steps, arm64={aZcSteps} steps, 0 heap allocs, 0 extern shims)"
+
+  -- Part 2: Boxed `ZeroCopyBoxedTest` (`Init.Data.ByteSpan` 0-alloc pipeline + thin `<sym>` wrapper + `@[secret]` `@*` non-unboxing)
+  let boxedZcSrc :=
+    "import Init.Data.ByteSpan\n" ++
+    "import Init.Data.CT\n\n" ++
+    "namespace ZeroCopyBoxedTest\n\n" ++
+    "@[secret]\n" ++
+    "structure SecretVaultCell where\n" ++
+    "  a0 : UInt64\n  a1 : UInt64\n  a2 : UInt64\n  a3 : UInt64\n\n" ++
+    "@[noinline] def mkSecretCell (x : UInt64) : @* SecretVaultCell :=\n" ++
+    "  ⟨x, x + 1, x + 2, x + 3⟩\n\n" ++
+    "@[noinline, secret] def consumeSecretCell (c : @* SecretVaultCell) : UInt64 :=\n" ++
+    "  declassify% \"cell\" (c.a0 ^^^ c.a1 ^^^ c.a2 ^^^ c.a3)\n\n" ++
+    "@[noinline] def applyClosure {α β : Type} (f : α → β) (x : α) : β := f x\n\n" ++
+    "@[noinline] def mkPairForClosure (x : UInt16) : UInt16 × Bool := (x + 11, x == 10)\n\n" ++
+    "@[noinline] def mkSeq24 (i : Nat) (ba : @* ByteArray) : @* ByteArray :=\n" ++
+    "  if i < 24 then mkSeq24 (i + 1) (ba.push (UInt8.ofNat (i + 1))) else ba\n\n" ++
+    "@[noinline]\n" ++
+    "def parseSpanZeroAlloc (ba : @& ByteArray) : UInt64 :=\n" ++
+    "  let full := ByteSpan.whole ba\n" ++
+    "  if full.off != 0 || full.size != 24 || full.isEmpty then 0xBAD10001\n" ++
+    "  else\n" ++
+    "    let mid := (full.drop 2).take 16\n" ++
+    "    if mid.off != 2 || mid.len != 16 then 0xBAD10002\n" ++
+    "    else if ByteSpan.getU8 ba mid 0 != 0x03 || ByteSpan.getU8 ba mid 16 != 0 ||\n" ++
+    "            ByteSpan.getU16LE ba mid 0 != 0x0403 || ByteSpan.getU16BE ba mid 0 != 0x0304 ||\n" ++
+    "            ByteSpan.getU32LE ba mid 0 != 0x06050403 || ByteSpan.getU32BE ba mid 0 != 0x03040506 ||\n" ++
+    "            ByteSpan.getU64LE ba mid 0 != 0x0A09080706050403 || ByteSpan.getU64BE ba mid 0 != 0x030405060708090A ||\n" ++
+    "            ByteSpan.getU64BE ba mid 10 != 0 then 0xBAD10003\n" ++
+    "    else\n" ++
+    "      match ByteSpan.take? mid 6 with\n" ++
+    "      | none => 0xBAD10004\n" ++
+    "      | some (hd, tl) =>\n" ++
+    "        if hd.off != 2 || hd.len != 6 || tl.off != 8 || tl.len != 10 || (ByteSpan.take? mid 17).isSome then 0xBAD10005\n" ++
+    "        else\n" ++
+    "          match ByteSpan.readU8? ba mid with\n" ++
+    "          | none => 0xBAD10006\n" ++
+    "          | some (r8, s1) =>\n" ++
+    "            match ByteSpan.readU16BE? ba s1 with\n" ++
+    "            | none => 0xBAD10007\n" ++
+    "            | some (r16, s2) =>\n" ++
+    "              match ByteSpan.readU32LE? ba s2 with\n" ++
+    "              | none => 0xBAD10008\n" ++
+    "              | some (r32, s3) =>\n" ++
+    "                match ByteSpan.readU64BE? ba s3 with\n" ++
+    "                | none => 0xBAD10009\n" ++
+    "                | some (r64, s4) =>\n" ++
+    "                  if r8 != 0x03 || r16 != 0x0405 || r32 != 0x09080706 ||\n" ++
+    "                     r64 != 0x0A0B0C0D0E0F1011 || (ByteSpan.readU16LE? ba s4).isSome then 0xBAD1000A\n" ++
+    "                  else\n" ++
+    "                    let (posEnd, sum16) := Id.run do\n" ++
+    "                      let mut pos : USize := 0\n" ++
+    "                      let mut acc : UInt64 := 0\n" ++
+    "                      while pos < 8 do\n" ++
+    "                        match ByteSpan.readU16BEAt? ba hd pos with\n" ++
+    "                        | none => break\n" ++
+    "                        | some (v, npos) =>\n" ++
+    "                          acc := acc + v.toUInt64\n" ++
+    "                          pos := npos\n" ++
+    "                      return (pos, acc)\n" ++
+    "                    let sub1 := ByteSpan.slice full 4 6\n" ++
+    "                    let sub2 := (full.drop 4).take 6\n" ++
+    "                    let sub3 := ByteSpan.slice full 5 6\n" ++
+    "                    if posEnd != 6 || sum16 != 0x0F12 ||\n" ++
+    "                       !ByteSpan.eqBytes ba sub1 ba sub2 || ByteSpan.eqBytes ba sub1 ba sub3 then\n" ++
+    "                      0xBAD1000B\n" ++
+    "                    else\n" ++
+    "                      0x425350414E5F4F4B\n\n" ++
+    "@[export zc_bytespan_boxed_suite, noinline]\n" ++
+    "def runByteSpanBoxed (seed : UInt64) : UInt64 :=\n" ++
+    "  let ba := mkSeq24 0 (ByteArray.emptyWithCapacity 24)\n" ++
+    "  let r1 := parseSpanZeroAlloc ba\n" ++
+    "  let r2 := parseSpanZeroAlloc ba\n" ++
+    "  let (cw, cf) := applyClosure mkPairForClosure 10\n" ++
+    "  let secXor := consumeSecretCell (mkSecretCell seed)\n" ++
+    "  let wantXor := seed ^^^ (seed + 1) ^^^ (seed + 2) ^^^ (seed + 3)\n" ++
+    "  if r1 == 0x425350414E5F4F4B && r2 == 0x425350414E5F4F4B && cw == 21 && cf && secXor == wantXor then\n" ++
+    "    0x425350414E5F4F4B\n" ++
+    "  else\n" ++
+    "    0xBAD100FF\n\n" ++
+    "end ZeroCopyBoxedTest\n"
+
+  enableInitializersExecution
+  let some bzcEnv ← Elab.runFrontend boxedZcSrc frontendOpts "ZeroCopyBoxedTest.lean" `ZeroCopyBoxedTest
+    | throw <| IO.userError "Elab.runFrontend failed for ZeroCopyBoxedTest"
+  let bzcMod ← runCore bzcEnv do
+    match ← compileCurrentModuleToLowIR `ZeroCopyBoxedTest #[] (emitInit := true) (emitMain := false) (skipBoxed := false) with
+    | .ok m => return m
+    | .error e => throwError "compileCurrentModuleToLowIR(ZeroCopyBoxedTest) failed: {e}"
+  let bzcErrs := checkModule bzcMod
+  if !bzcErrs.isEmpty then
+    throw <| IO.userError s!"LowIR.Check(ZeroCopyBoxedTest) failed: {bzcErrs.map toString}"
+
+  -- Safety Audit 3: `@[secret]` / `@*` cell (`mkSecretCell`, `consumeSecretCell`) MUST NOT be unboxed!
+  for fn in bzcMod.funcs do
+    if (fn.symbol.splitOn "SecretCell").length > 1 && fn.symbol.endsWith "___unbox" then
+      throw <| IO.userError s!"SAFETY VIOLATION: @[secret] / @* cell function {fn.symbol} was unboxed!"
+  -- Meanwhile `mkPairForClosure` MUST have BOTH `___unbox` AND thin boxed wrapper `<sym>`!
+  if !bzcMod.funcs.any (·.symbol == "l_ZeroCopyBoxedTest_mkPairForClosure___unbox") ||
+     !bzcMod.funcs.any (·.symbol == "l_ZeroCopyBoxedTest_mkPairForClosure") then
+    throw <| IO.userError "EXPECTED both ___unbox and thin boxed wrapper for mkPairForClosure!"
+  -- And `parseSpanZeroAlloc` MUST have 0 heap allocation calls!
+  let some parseSpanFn := bzcMod.funcs.find? (·.symbol == "l_ZeroCopyBoxedTest_parseSpanZeroAlloc")
+    | throw <| IO.userError "missing l_ZeroCopyBoxedTest_parseSpanZeroAlloc"
+  for b in parseSpanFn.blocks do
+    for ins in b.instrs do
+      if let .call _ sym _ _ _ := ins then
+        if sym.startsWith "lean_alloc" || sym.startsWith "lean_box" then
+          throw <| IO.userError s!"EXPECTED 0 heap allocs in zc_parse_span_zero_alloc, found {sym}!"
+
+  let bzcX86 ← compileX86All bzcMod
+  let bzcArm ← compileArmAll bzcMod
+  IO.FS.writeBinFile (armObjPath arch "lean_silicon_zerocopy_boxed_arm64")
+    (emitArm64MachO bzcMod.globals bzcArm (.macos 14 0))
+
+  let bzcInitSym := LeanSilicon.Frontend.LeanCompat.moduleInitFnName bzcEnv `ZeroCopyBoxedTest
+  let xB0 ← match linkForSim bzcMod.globals bzcX86 with
+    | .ok s => pure s | .error e => throw <| IO.userError s!"x86 linkForSim(ZeroCopyBoxedTest) failed: {e}"
+  let (xBInit, xB1, _) ← match callSymOnX86 xB0 bzcInitSym #[1] with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 init ZeroCopyBoxedTest failed: {e}"
+  let xB2 := LeanSilicon.Verify.BoxedSim.simDecObj xB1 xBInit
+  let (xBRes, xB3, _) ← match callSymOnX86 xB2 "zc_bytespan_boxed_suite" #[7] 300000 with
+    | .ok r => pure r | .error e => throw <| IO.userError s!"x86 zc_bytespan_boxed_suite failed: {e}"
+  assertEq "x86 zc_bytespan_boxed_suite(7)" xBRes 0x425350414E5F4F4B
+  if xB3.liveAllocs != 0 then
+    throw <| IO.userError s!"x86 MEMORY LEAK in zc_bytespan_boxed_suite: liveAllocs={xB3.liveAllocs}"
+
+  let aB0 ← unwrapArm (linkArmForSim bzcMod.globals bzcArm)
+  let (aBInit, _, aB1, _) ← unwrapArm (callSymOnArm64 aB0 bzcInitSym #[1])
+  let aB2 := LeanSilicon.Verify.Arm64Sim.simDecObj aB1 aBInit
+  let (aBRes, _, aB3, _) ← unwrapArm (callSymOnArm64 aB2 "zc_bytespan_boxed_suite" #[7] 300000)
+  assertEq s!"arm64({repr arch}) zc_bytespan_boxed_suite(7)" aBRes 0x425350414E5F4F4B
+  if aB3.liveAllocs != 0 then
+    throw <| IO.userError s!"arm64 MEMORY LEAK in zc_bytespan_boxed_suite: liveAllocs={aB3.liveAllocs}"
+  IO.println s!"  [BYTESPAN-UNBOX] Init.Data.ByteSpan (0 allocs in parseSpanZeroAlloc) + thin boxed wrapper + @[secret] @* cell preservation PASS (liveAllocs=0)"
+
 private unsafe def testArm64Suite (env : Environment) : IO Unit := do
   testArm64Secret env
   testArm64Boxed env
@@ -1939,6 +2471,7 @@ private unsafe def testArm64Suite (env : Environment) : IO Unit := do
   testHardwareOps
   testMiniCompilerAndRt
   testStackAllocAudit
+  testZeroCopyAndUnboxSuite
   testArmv80Atomics
   testArmv80Gate
   IO.println "=== ARM64 suites again with --march armv8.0-a ==="
@@ -1948,6 +2481,7 @@ private unsafe def testArm64Suite (env : Environment) : IO Unit := do
   testFloatSuite env .armv80
   testMiniCompilerAndRt .armv80
   testStackAllocAudit .armv80
+  testZeroCopyAndUnboxSuite .armv80
 
 unsafe def main : IO UInt32 := do
   IO.println "=== lean-silicon Phase 1: Native x86-64 Verification Suite ==="
