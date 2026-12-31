@@ -193,7 +193,8 @@ lake env "$LS" --arch x86_64 --format elf64 --no-init --no-main --no-boxed --qui
 
 "$LD_LLD" -m elf_x86_64 -e 0 --unresolved-symbols=ignore-all \
   -o "$TMP/SecretE2E.x86.elf" "$TMP/SecretE2E.x86.o" "$TMP/RtStubs.x86.o"
-if ! objdump -d "$TMP/SecretE2E.x86.elf" | grep -A 25 "<silo_fe_scrub_wipe>:" | grep -q "lean_scrub_stack"; then
+objdump -d "$TMP/SecretE2E.x86.elf" > "$TMP/x86.dis"  # a file, so `grep -q` cannot SIGPIPE objdump
+if ! grep -A 25 "<silo_fe_scrub_wipe>:" "$TMP/x86.dis" | grep "lean_scrub_stack" >/dev/null; then
   echo "FAIL: x86-64 silo_fe_scrub_wipe does not call lean_scrub_stack!" >&2
   objdump -d "$TMP/SecretE2E.x86.elf" | grep -A 25 "<silo_fe_scrub_wipe>:" >&2
   exit 1
@@ -301,7 +302,8 @@ EOF
 
   "$TMP/secret_e2e_arm64"
 
-  if ! otool -tV "$TMP/secret_e2e_arm64" | grep -A 30 "^_silo_fe_scrub_wipe:" | grep -q "lean_scrub_stack"; then
+  otool -tV "$TMP/secret_e2e_arm64" > "$TMP/arm64.dis"
+  if ! grep -A 30 "^_silo_fe_scrub_wipe:" "$TMP/arm64.dis" | grep "lean_scrub_stack" >/dev/null; then
     echo "FAIL: ARM64 Mach-O _silo_fe_scrub_wipe does not call _lean_scrub_stack!" >&2
     otool -tV "$TMP/secret_e2e_arm64" | grep -A 30 "^_silo_fe_scrub_wipe:" >&2
     exit 1

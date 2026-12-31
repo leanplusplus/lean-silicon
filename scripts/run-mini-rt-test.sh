@@ -141,11 +141,14 @@ lake env "$LS" "${HOST_SILICON_FLAGS[@]}" --no-main --quiet --mod-name Freestand
 "$TMP/freestanding_init"
 
 echo "=== [6/6] Cross-module ._boxed wrappers for @[extern] & explicitBoxing without libInit.a (lean-silicon#7) ==="
-if ! nm -gU "$TMP/Init.Prelude.o" | grep -q "l_String_toByteArray___boxed"; then
+# Search a file, not a pipe: `grep -q` exits on the first match, and under `pipefail` the resulting
+# SIGPIPE in `nm` would count as a missing symbol.
+nm -gU "$TMP/Init.Prelude.o" > "$TMP/prelude.syms"
+if ! grep -q "l_String_toByteArray___boxed" "$TMP/prelude.syms"; then
   echo "FAIL: Init.Prelude.o missing l_String_toByteArray___boxed" >&2
   exit 1
 fi
-if ! nm -gU "$TMP/Init.Prelude.o" | grep -q "l_instDecidableEqString___boxed"; then
+if ! grep -q "l_instDecidableEqString___boxed" "$TMP/prelude.syms"; then
   echo "FAIL: Init.Prelude.o missing l_instDecidableEqString___boxed" >&2
   exit 1
 fi
@@ -184,14 +187,15 @@ EOF
 lake env "$LS" "${HOST_SILICON_FLAGS[@]}" --no-main --quiet --mod-name BoxedWrapperRef \
   compile-file "$TMP/BoxedWrapperRef.lean" "$TMP/BoxedWrapperRef.o" >/dev/null
 
-if ! nm -u "$TMP/BoxedWrapperRef.o" | grep -q "l_String_toByteArray___boxed"; then
+nm -u "$TMP/BoxedWrapperRef.o" > "$TMP/boxed_ref.syms"
+if ! grep -q "l_String_toByteArray___boxed" "$TMP/boxed_ref.syms"; then
   echo "FAIL: BoxedWrapperRef.o did not reference l_String_toByteArray___boxed as expected" >&2
-  nm -u "$TMP/BoxedWrapperRef.o" >&2
+  cat "$TMP/boxed_ref.syms" >&2
   exit 1
 fi
-if ! nm -u "$TMP/BoxedWrapperRef.o" | grep -q "l_instDecidableEqString___boxed"; then
+if ! grep -q "l_instDecidableEqString___boxed" "$TMP/boxed_ref.syms"; then
   echo "FAIL: BoxedWrapperRef.o did not reference l_instDecidableEqString___boxed as expected" >&2
-  nm -u "$TMP/BoxedWrapperRef.o" >&2
+  cat "$TMP/boxed_ref.syms" >&2
   exit 1
 fi
 

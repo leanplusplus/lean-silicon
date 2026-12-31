@@ -119,7 +119,7 @@ theorem write64_canRead (m : Mem Unit) (a v addr : BitVec 64) (n : Nat) :
   unfold Mem.canRead
   rw [allPerm_congr (write64_perm m a v) _ addr n, unit_allMetaReadable, unit_allMetaReadable]
 
-private theorem perm_of_allPerm {m : Mem Unit} {p : Option Perm → Bool} {a : BitVec 64} {n : Nat}
+theorem perm_of_allPerm {m : Mem Unit} {p : Option Perm → Bool} {a : BitVec 64} {n : Nat}
     (hall : m.allPerm p a n = true) {i : Nat} (hi : i < n) :
     p (m.perm (a + BitVec.ofNat 64 i)) = true := by
   induction n generalizing a i with
@@ -134,7 +134,7 @@ private theorem perm_of_allPerm {m : Mem Unit} {p : Option Perm → Bool} {a : B
       have haddr : a + 1#64 + BitVec.ofNat 64 j = a + BitVec.ofNat 64 (j + 1) := by bv_omega
       rwa [haddr] at hsub
 
-private theorem exec_ne_write_byte {m : Mem Unit} {x y : BitVec 64}
+theorem exec_ne_write_byte {m : Mem Unit} {x y : BitVec 64}
     (hx : (m.perm x).x = true) (hy : ((m.perm y).w && !(m.perm y).x) = true) :
     x ≠ y := by
   intro heq

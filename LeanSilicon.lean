@@ -11,6 +11,7 @@ import LeanSilicon.Target.X86.ABI
 import LeanSilicon.Target.X86.Lower
 import LeanSilicon.Target.X86.Emit
 import LeanSilicon.Target.ARM64.ABI
+import LeanSilicon.Target.ARM64.March
 import LeanSilicon.Target.ARM64.Lower
 import LeanSilicon.Target.ARM64.Emit
 import LeanSilicon.Object.ELF64
@@ -28,3 +29,4 @@ import LeanSilicon.Verify.BoxedSim
 import LeanSilicon.Verify.Arm64Sim
 import LeanSilicon.Verify.CtEq4Proof
 import LeanSilicon.Verify.Arm64CtEq4Proof
+import LeanSilicon.Verify.Arm64ExclAtomicsProof

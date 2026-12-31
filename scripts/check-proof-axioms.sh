@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# CI gate for the 4 mechanized machine-code equivalence theorems (lean-silicon#4):
+# CI gate for the 9 mechanized machine-code equivalence theorems (lean-silicon#4):
 #   1. LeanSilicon.Verify.CtEq4Proof.ctEq4_compiled_bytes_correct          (x86-64 Rattle)
 #   2. LeanSilicon.Verify.Arm64CtEq4Proof.ctEq4_arm64_compiled_bytes_correct   (ARM64 DeepMind)
 #   3. LeanSilicon.Verify.Arm64CtEq4Proof.selectBit_arm64_compiled_bytes_correct (ARM64 DeepMind)
 #   4. LeanSilicon.Verify.Arm64CtEq4Proof.selectMask_arm64_compiled_bytes_correct (ARM64 DeepMind)
+#   5-9. LeanSilicon.Verify.Arm64ExclAtomicsProof: the ARMv8.0-A LDAXR/STLXR loops equal
+#        LDADDAL/SWPAL for every finite STLXR failure schedule (exclRmw32_reaches,
+#        exclRmw32_equiv_lse), and compileArmFunc emits those loops (compiled_*_has_loop)
 #
 # Verifies:
-#   - Both proof modules compile cleanly under `lake build`
-#   - All 4 symbols are genuine kernel `theorem`s (not axioms/defs)
+#   - All proof modules compile cleanly under `lake build`
+#   - All 9 symbols are genuine kernel `theorem`s (not axioms/defs)
 #   - Their transitive axiom dependencies are a subset of the 3 standard Lean axioms
 #     {propext, Classical.choice, Quot.sound} (0 `sorryAx`, 0 `Lean.ofReduceBool`, 0 custom axioms)
 #   - Negative control: confirms the same checker rejects a planted custom axiom and `sorry`.
@@ -17,14 +20,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "=== [PROOF-GATE 1/3] Building CtEq4Proof and Arm64CtEq4Proof ==="
-lake build LeanSilicon.Verify.CtEq4Proof LeanSilicon.Verify.Arm64CtEq4Proof
+echo "=== [PROOF-GATE 1/3] Building CtEq4Proof, Arm64CtEq4Proof and Arm64ExclAtomicsProof ==="
+lake build LeanSilicon.Verify.CtEq4Proof LeanSilicon.Verify.Arm64CtEq4Proof \
+  LeanSilicon.Verify.Arm64ExclAtomicsProof
 
-echo "=== [PROOF-GATE 2/3] Auditing axioms of all 4 machine-code equivalence theorems ==="
+echo "=== [PROOF-GATE 2/3] Auditing axioms of all 9 machine-code equivalence theorems ==="
 lake env lean --stdin <<'EOF'
 import Lean
 import LeanSilicon.Verify.CtEq4Proof
 import LeanSilicon.Verify.Arm64CtEq4Proof
+import LeanSilicon.Verify.Arm64ExclAtomicsProof
 
 open Lean
 
@@ -48,16 +53,26 @@ private def auditTheorem (nm : Name) : CoreM Unit := do
     ``LeanSilicon.Verify.CtEq4Proof.ctEq4_compiled_bytes_correct,
     ``LeanSilicon.Verify.Arm64CtEq4Proof.ctEq4_arm64_compiled_bytes_correct,
     ``LeanSilicon.Verify.Arm64CtEq4Proof.selectBit_arm64_compiled_bytes_correct,
-    ``LeanSilicon.Verify.Arm64CtEq4Proof.selectMask_arm64_compiled_bytes_correct
+    ``LeanSilicon.Verify.Arm64CtEq4Proof.selectMask_arm64_compiled_bytes_correct,
+    ``LeanSilicon.Verify.Arm64ExclAtomicsProof.exclRmw32_reaches,
+    ``LeanSilicon.Verify.Arm64ExclAtomicsProof.exclRmw32_equiv_lse,
+    ``LeanSilicon.Verify.Arm64ExclAtomicsProof.compiled_atomicFetchAdd32_has_loop,
+    ``LeanSilicon.Verify.Arm64ExclAtomicsProof.compiled_atomicSub32_has_loop,
+    ``LeanSilicon.Verify.Arm64ExclAtomicsProof.compiled_atomicXchg32_has_loop
   ]
   for nm in targets do
     auditTheorem nm
-  IO.println s!"  Verified {targets.size}/4 theorems: standard axioms only (0 sorry, 0 native_decide, 0 custom axioms)."
+  IO.println s!"  Verified {targets.size}/9 theorems: standard axioms only (0 sorry, 0 native_decide, 0 custom axioms)."
 
 #print axioms LeanSilicon.Verify.CtEq4Proof.ctEq4_compiled_bytes_correct
 #print axioms LeanSilicon.Verify.Arm64CtEq4Proof.ctEq4_arm64_compiled_bytes_correct
 #print axioms LeanSilicon.Verify.Arm64CtEq4Proof.selectBit_arm64_compiled_bytes_correct
 #print axioms LeanSilicon.Verify.Arm64CtEq4Proof.selectMask_arm64_compiled_bytes_correct
+#print axioms LeanSilicon.Verify.Arm64ExclAtomicsProof.exclRmw32_reaches
+#print axioms LeanSilicon.Verify.Arm64ExclAtomicsProof.exclRmw32_equiv_lse
+#print axioms LeanSilicon.Verify.Arm64ExclAtomicsProof.compiled_atomicFetchAdd32_has_loop
+#print axioms LeanSilicon.Verify.Arm64ExclAtomicsProof.compiled_atomicSub32_has_loop
+#print axioms LeanSilicon.Verify.Arm64ExclAtomicsProof.compiled_atomicXchg32_has_loop
 EOF
 
 echo "=== [PROOF-GATE 3/3] Negative control: planted custom axiom & sorry must FAIL ==="
@@ -119,4 +134,4 @@ if ! grep -q "REJECTED_SORRY_AXIOM" "$TMP_ERR"; then
 fi
 echo "  [OK] negative control rejected sorryAx as expected"
 
-echo "=== ALL 4 MACHINE-CODE EQUIVALENCE PROOF AXIOM GATES PASSED ==="
+echo "=== ALL 9 MACHINE-CODE EQUIVALENCE PROOF AXIOM GATES PASSED ==="

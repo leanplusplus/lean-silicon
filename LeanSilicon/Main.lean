@@ -30,6 +30,7 @@ open LeanSilicon.Verify.X86Sim
 
 structure CliOpts where
   arch : TargetArch := .x86_64
+  march : ArmArch := .lse
   format? : Option ObjFormat := none
   platform : ApplePlatform := .macos 14 0
   minOs? : Option (Nat × Nat) := none
@@ -105,7 +106,7 @@ private def emitLowMod (opts : CliOpts) (globals : Array GlobalDef) (funcs : Arr
   | .arm64, .macho64 | .arm64, .elf64 =>
     let mut emitted : Array EmittedArmFunc := #[]
     for fn in funcs do
-      match compileArmFunc fn with
+      match compileArmFunc fn opts.march with
       | .ok ef =>
         if !opts.quiet then
           IO.println s!"  [ARM64]  {fn.name} ({ef.symbol}): {ef.insns.size} insns, {ef.code.size} bytes, secret={ef.secret}"
@@ -252,6 +253,8 @@ private def parseFlags (args : List String) (opts : CliOpts := {}) :
     parseFlags rest { opts with arch := .x86_64 }
   | "--arch" :: "arm64" :: rest | "--arch" :: "aarch64" :: rest =>
     parseFlags rest { opts with arch := .arm64 }
+  | "--march" :: m :: rest => do
+    parseFlags rest { opts with march := ← parseArmArch m }
   | "--format" :: "elf64" :: rest =>
     parseFlags rest { opts with format? := some .elf64 }
   | "--format" :: "macho64" :: rest | "--format" :: "macho" :: rest =>
@@ -315,6 +318,9 @@ unsafe def main (args : List String) : IO UInt32 := do
   let (opts, rest) ← match parseFlags args with
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
+  if opts.march != .lse && opts.arch != .arm64 then
+    IO.eprintln "error: --march requires an ARM64 target (--arch arm64 or an aarch64 --target)"
+    return 1
   match rest with
   | "compile" :: modStr :: outObj :: decl1 :: more =>
     compileModuleDecls opts modStr outObj (decl1 :: more) false
@@ -380,6 +386,7 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.println "  lean-silicon [flags] emit-wrap-thunks <out.o> <sym1> [sym2 ...]"
     IO.println "  lean-silicon daemon --stdio | --port <port> | --connect <port> ..."
     IO.println "flags: --target <triple>  --arch x86_64|arm64  --format elf64|macho64"
+    IO.println "       --march armv8.0-a  (ARM64: no LSE atomics; reject any instruction newer than v8.0)"
     IO.println "       --platform macos|ios|iossim|maccatalyst  --minos <maj.min>"
     IO.println "       --setup <Mod.setup.json>  --mod-name <Mod>  --no-init  --no-main  --no-boxed"
     IO.println "       --wipe-hook <sym>  --secret-manifest <out.secret.json>  --emit-secret-manifest"

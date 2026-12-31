@@ -8,6 +8,7 @@ import LeanSilicon.LowIR.AST
 import LeanSilicon.LowIR.Opt
 import LeanSilicon.RegAlloc.LinearScan
 import LeanSilicon.Target.ARM64.ABI
+import LeanSilicon.Target.ARM64.March
 
 /-!
   Lowers `LowIR.Func` directly into Google DeepMind `Arm64.Instr` sequences with symbolic labels
@@ -547,8 +548,9 @@ private def computeArmUseCounts (fn : LowIR.Func) : Array Nat := Id.run do
       if u < cnt.size then cnt := cnt.set! u (cnt[u]! + 1)
   return cnt
 
-/-- Lower a `LowIR.Func` to ARM64 `LoweredArmFunc` using DeepMind `Arm64.Instr`. -/
-def lowerArmFunc (fn : LowIR.Func) : LoweredArmFunc := Id.run do
+/-- Lower a `LowIR.Func` to ARM64 `LoweredArmFunc` using DeepMind `Arm64.Instr`.
+    `arch` only affects the 32-bit atomics (`rmw32Instrs`). -/
+def lowerArmFunc (fn : LowIR.Func) (arch : ArmArch := .lse) : LoweredArmFunc := Id.run do
   let fn := LowIR.Opt.optFunc fn
   let fastOpt := !fn.secret
   let useCounts := if fastOpt then computeArmUseCounts fn else #[]
@@ -912,17 +914,17 @@ def lowerArmFunc (fn : LowIR.Func) : LoweredArmFunc := Id.run do
           out := out ++ ldV
           out := out ++ storeMem (widthToMemWidth w) vReg aReg offset.toInt scratch3
       | .atomicSub32 addr val =>
-        -- 32-bit atomic subtract: negate `val` and execute LSE `LDADDAL w10, w11, [x9]`
+        -- 32-bit atomic subtract: negate `val` and atomically add (`w10` to `[x9]`, old value to `w11`)
         out := out ++ loadLoc fl scratch0 (alloc.locOf addr)
         out := out ++ loadLoc fl scratch1 (alloc.locOf val)
         out := out.push (.instr (.addSubShift .W32 .SUB scratch1 .xzr scratch1 .LSL 0))
-        out := out.push (.instr (.atomicRmw .ADD .W32 true true scratch1 scratch0 scratch2))
+        out := out ++ (rmw32Instrs arch .add).map ArmItem.instr
       | .atomicFetchAdd32 dst addr val =>
         if fastOpt then blkConsts := blkConsts.erase dst
         out := out ++ loadLoc fl scratch0 (alloc.locOf addr)
         out := out ++ loadLoc fl scratch1 (alloc.locOf val)
-        -- All 3 regs distinct (`scratch1=x10, scratch0=x9, scratch2=x11`): LSE `LDADDAL w10, w11, [x9]`
-        out := out.push (.instr (.atomicRmw .ADD .W32 true true scratch1 scratch0 scratch2))
+        -- Atomic add of `w10` to `[x9]`, old value to `w11` (LSE: `LDADDAL w10, w11, [x9]`)
+        out := out ++ (rmw32Instrs arch .add).map ArmItem.instr
         match alloc.locOf dst with
         | .reg idx => out := out.push (.instr (movReg (regOfIdx idx) scratch2))
         | .spill s => out := out ++ storeMem .X64 scratch2 .fp (spillOffsetOf fl s) scratch3
@@ -930,8 +932,8 @@ def lowerArmFunc (fn : LowIR.Func) : LoweredArmFunc := Id.run do
         if fastOpt then blkConsts := blkConsts.erase dst
         out := out ++ loadLoc fl scratch0 (alloc.locOf addr)
         out := out ++ loadLoc fl scratch1 (alloc.locOf val)
-        -- All 3 regs distinct (`scratch1=x10, scratch0=x9, scratch2=x11`): LSE `SWPAL w10, w11, [x9]`
-        out := out.push (.instr (.atomicRmw .SWP .W32 true true scratch1 scratch0 scratch2))
+        -- Atomic exchange of `w10` with `[x9]`, old value to `w11` (LSE: `SWPAL w10, w11, [x9]`)
+        out := out ++ (rmw32Instrs arch .swp).map ArmItem.instr
         match alloc.locOf dst with
         | .reg idx => out := out.push (.instr (movReg (regOfIdx idx) scratch2))
         | .spill s => out := out ++ storeMem .X64 scratch2 .fp (spillOffsetOf fl s) scratch3

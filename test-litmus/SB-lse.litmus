@@ -1,0 +1,9 @@
+AArch64 SB-lse
+(* SB-loop with SWPAL. *)
+{ 0:X1=x; 0:X9=z; 0:X3=y; 0:X10=1; 1:X1=y; 1:X9=w; 1:X3=x; 1:X10=1; }
+ P0                  | P1                  ;
+ MOV W0,#1           | MOV W0,#1           ;
+ STR W0,[X1]         | STR W0,[X1]         ;
+ SWPAL W10,W11,[X9]  | SWPAL W10,W11,[X9]  ;
+ LDR W2,[X3]         | LDR W2,[X3]         ;
+exists (0:X2=0 /\ 1:X2=0)

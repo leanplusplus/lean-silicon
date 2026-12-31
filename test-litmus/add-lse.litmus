@@ -1,0 +1,6 @@
+AArch64 add-lse
+(* add-loop with LDADDAL. *)
+{ x=0; 0:X9=x; 0:X10=1; 1:X9=x; 1:X10=2; }
+ P0                  | P1                  ;
+ LDADDAL W10,W11,[X9]| LDADDAL W10,W11,[X9];
+forall (x=3 /\ ((0:X11=0 /\ 1:X11=1) \/ (0:X11=2 /\ 1:X11=0)))

@@ -52,6 +52,7 @@ structure CompileRequest where
   modName? : Option String := none
   setupPath? : Option String := none
   target? : Option String := none
+  march? : Option String := none
   emitInit : Bool := true
   emitMain : Bool := true
   hiddenVisibility : Bool := false
@@ -140,6 +141,7 @@ def parseRequestJson (line : String) : Except String CompileRequest := do
     modName? := getOptStr j "modName"
     setupPath? := getOptStr j "setup"
     target? := getOptStr j "target"
+    march? := getOptStr j "march"
     emitInit := getOptBool j "emitInit" true
     emitMain := getOptBool j "emitMain" true
     hiddenVisibility := getOptBool j "hidden" false
@@ -161,6 +163,7 @@ def requestToJson (req : CompileRequest) : Json := Id.run do
   if let some m := req.modName? then kvs := ("modName", toJson m) :: kvs
   if let some s := req.setupPath? then kvs := ("setup", toJson s) :: kvs
   if let some t := req.target? then kvs := ("target", toJson t) :: kvs
+  if let some m := req.march? then kvs := ("march", toJson m) :: kvs
   if let some w := req.wipeHook? then kvs := ("wipeHook", toJson w) :: kvs
   if let some sm := req.secretManifestPath? then kvs := ("secretManifest", toJson sm) :: kvs
   if !req.decls.isEmpty then kvs := ("decls", toJson req.decls) :: kvs
@@ -173,7 +176,7 @@ structure DaemonState where
   requestsServed : Nat := 0
   cacheHits : Nat := 0
 
-private def emitNativeObject (spec : TargetSpec) (globals : Array GlobalDef) (funcs : Array LowIR.Func)
+private def emitNativeObject (spec : TargetSpec) (march : ArmArch) (globals : Array GlobalDef) (funcs : Array LowIR.Func)
     (outObjPath : System.FilePath) : IO (Except String Nat) := do
   match spec.arch, spec.format with
   | .x86_64, .elf64 =>
@@ -188,7 +191,7 @@ private def emitNativeObject (spec : TargetSpec) (globals : Array GlobalDef) (fu
   | .arm64, .macho64 | .arm64, .elf64 =>
     let mut emitted : Array EmittedArmFunc := #[]
     for fn in funcs do
-      match compileArmFunc fn with
+      match compileArmFunc fn march with
       | .ok ef => emitted := emitted.push ef
       | .error e => return .error s!"ARM64 emit error in {fn.name}: {e}"
     let obj :=
@@ -212,6 +215,14 @@ unsafe def handleCompileFile (stateRef : IO.Ref DaemonState) (req : CompileReque
       | .error e => return { ok := false, error? := some e }
     | none => pure hostDefaultTarget
   let spec := if req.hiddenVisibility then { spec with hiddenVisibility := true } else spec
+  let march ← match req.march? with
+    | some m =>
+      match parseArmArch m with
+      | .ok a => pure a
+      | .error e => return { ok := false, error? := some e }
+    | none => pure .lse
+  if march != .lse && spec.arch != .arm64 then
+    return { ok := false, error? := some "--march requires an ARM64 target" }
 
   let filePath : System.FilePath := req.file
   let input ← try IO.FS.readFile filePath catch e =>
@@ -228,6 +239,7 @@ unsafe def handleCompileFile (stateRef : IO.Ref DaemonState) (req : CompileReque
     | none, none => Name.mkSimple (filePath.fileStem.getD "Main")
 
   let cacheKey := req.file ++ "\x00" ++ (req.setupPath?.getD "") ++ "\x00" ++ modName.toString
+    ++ "\x00" ++ reprStr march
   let st0 ← stateRef.get
   let old? := st0.snapCache.get? cacheKey
   let cacheHit := old?.isSome
@@ -334,7 +346,7 @@ unsafe def handleCompileFile (stateRef : IO.Ref DaemonState) (req : CompileReque
     }
   let tIr ← IO.monoNanosNow
 
-  let objBytes ← match ← emitNativeObject spec lowMod.globals lowMod.funcs req.outObj with
+  let objBytes ← match ← emitNativeObject spec march lowMod.globals lowMod.funcs req.outObj with
     | .ok sz => pure sz
     | .error e =>
       let tEnd ← IO.monoNanosNow
@@ -488,6 +500,7 @@ private def parseClientArgs (args : List String) (req : CompileRequest := {}) :
   match args with
   | [] => .ok req
   | "--target" :: t :: rest => parseClientArgs rest { req with target? := some t }
+  | "--march" :: m :: rest => parseClientArgs rest { req with march? := some m }
   | "--setup" :: s :: rest => parseClientArgs rest { req with setupPath? := some s }
   | "--mod-name" :: m :: rest => parseClientArgs rest { req with modName? := some m }
   | "--no-init" :: rest => parseClientArgs rest { req with emitInit := false }
