@@ -588,6 +588,25 @@ private partial def emitUnboxPackAlloc (layout : UnboxStructLayout)
     for h : i in 0...children.size do
       pushInstr (.store .w64 obj (Int32.ofInt (Int.ofNat (8 + 8 * i))) children[i])
     return (obj, k)
+  | .mixedCtor cidx fields numUsize ssize slots =>
+    let mut k := leafIdx
+    let mut children : Array VReg := Array.mkEmpty fields.size
+    for f in fields do
+      let (ch, k') ← emitUnboxPackAlloc layout f structPtr k
+      children := children.push ch
+      k := k'
+    let obj ← emitAllocHeapCtor cidx fields.size (8 * numUsize + ssize)
+    for h : i in 0...children.size do
+      pushInstr (.store .w64 obj (Int32.ofInt (Int.ofNat (8 + 8 * i))) children[i])
+    for slot in slots do
+      let w := layout.widths[k]!
+      let val ← emitLoad w structPtr layout.offsets[k]!
+      let dstOff : Nat :=
+        if slot.isUsize then 8 + 8 * slot.wordIdx
+        else 8 + 8 * slot.wordIdx + slot.byteOffset
+      pushInstr (.store (if slot.isUsize then .w64 else w) obj (Int32.ofInt (Int.ofNat dstOff)) val)
+      k := k + 1
+    return (obj, k)
   | .optionShape inner =>
     let tag ← emitLoad .w8 structPtr layout.offsets[leafIdx]!
     let zeroV ← emitConst 0
@@ -637,6 +656,21 @@ private partial def emitUnboxUnpackObj (layout : UnboxStructLayout)
     for h : i in 0...fields.size do
       let cv ← emitLoad .w64 srcObj (Int32.ofInt (Int.ofNat (8 + 8 * i)))
       k ← emitUnboxUnpackObj layout fields[i] cv dstStructPtr k false
+    if owned then emitDec srcObj false
+    return k
+  | .mixedCtor _ fields _ _ slots =>
+    let mut k := leafIdx
+    for h : i in 0...fields.size do
+      let cv ← emitLoad .w64 srcObj (Int32.ofInt (Int.ofNat (8 + 8 * i)))
+      k ← emitUnboxUnpackObj layout fields[i] cv dstStructPtr k false
+    for slot in slots do
+      let w := layout.widths[k]!
+      let srcOff : Nat :=
+        if slot.isUsize then 8 + 8 * slot.wordIdx
+        else 8 + 8 * slot.wordIdx + slot.byteOffset
+      let val ← emitLoad (if slot.isUsize then .w64 else w) srcObj (Int32.ofInt (Int.ofNat srcOff))
+      pushInstr (.store w dstStructPtr layout.offsets[k]! val)
+      k := k + 1
     if owned then emitDec srcObj false
     return k
   | .optionShape inner =>
@@ -3653,9 +3687,9 @@ private partial def lowerCode (c : Code .impure) : LowerM Unit := do
         let secretKids : Array (Nat × Name × Option CtorInfo) :=
           match wipeInfo? with
           | some (.single cw) => cw.secretChildren
-          | some (.multi _ _ refCtors) =>
+          | some (.multi _ _ refCtors) | some (.container _ refCtors) =>
             (refCtors.find? (·.info.name == info.name)).map (·.secretChildren) |>.getD #[]
-          | none => #[]
+          | some (.array ..) | none => #[]
         if !secretKids.isEmpty then
           emitReleaseSecretCtorObjs base info secretKids
         else
@@ -3906,6 +3940,114 @@ where
         emitIfDo isRef true emitSwitch
       else
         emitSwitch
+    | .container hasScalar refCtors =>
+      if alreadyReleasedObjs then
+        pushInstr (.call none "lean_free_object" #[v])
+      else
+        let emitBody : LowerM Unit := do
+          let rc32 ← emitLoad .w32 v 0
+          let one ← emitConst 1
+          let isExcl ← emitBin .eq rc32 one
+          let exclBid ← freshBlockId
+          let sharedBid ← freshBlockId
+          let doneBid ← freshBlockId
+          finishBlock (.br isExcl exclBid #[] sharedBid #[] true)
+          startBlock exclBid
+          if refCtors.isEmpty then
+            emitDec v false
+            finishBlock (.jmp doneBid #[])
+          else
+            let tag ← emitLoad .w8 v 7
+            let defaultBid ← freshBlockId
+            for h : idx in 0...refCtors.size do
+              let cw := refCtors[idx]
+              let cidxV ← emitConst (UInt64.ofNat cw.info.cidx)
+              let cmp ← emitBin .eq tag cidxV
+              let matchBid ← freshBlockId
+              let nextBid ← if idx + 1 == refCtors.size then pure defaultBid else freshBlockId
+              finishBlock (.br cmp matchBid #[] nextBid #[] true)
+              startBlock matchBid
+              emitReleaseSecretCtorObjs v cw.info cw.secretChildren
+              pushInstr (.call none "lean_free_object" #[v])
+              finishBlock (.jmp doneBid #[])
+              if idx + 1 < refCtors.size then
+                startBlock nextBid
+            startBlock defaultBid
+            emitDec v false
+            finishBlock (.jmp doneBid #[])
+          startBlock sharedBid
+          emitDec v false
+          finishBlock (.jmp doneBid #[])
+          startBlock doneBid
+        if hasScalar then
+          let isScal ← emitIsScalar v
+          let zeroV ← emitConst 0
+          let isRef ← emitBin .eq isScal zeroV
+          emitIfDo isRef true emitBody
+        else
+          emitBody
+    | .array _ leafElemInfo? =>
+      if alreadyReleasedObjs then
+        pushInstr (.call none "lean_free_object" #[v])
+      else
+        let rc32 ← emitLoad .w32 v 0
+        let one ← emitConst 1
+        let isExcl ← emitBin .eq rc32 one
+        let exclBid ← freshBlockId
+        let sharedBid ← freshBlockId
+        let doneBid ← freshBlockId
+        finishBlock (.br isExcl exclBid #[] sharedBid #[] true)
+        startBlock exclBid
+        match leafElemInfo? with
+        | some childInfo =>
+          let n ← emitLoad .w64 v 8
+          let zero ← emitConst 0
+          let hdrBid ← freshBlockId
+          let bodyBid ← freshBlockId
+          let afterBid ← freshBlockId
+          let idxReg ← freshVReg
+          finishBlock (.jmp hdrBid #[zero])
+          startBlock hdrBid #[idxReg]
+          let cond ← emitBin .ult idxReg n
+          finishBlock (.br cond bodyBid #[] afterBid #[] true)
+          startBlock bodyBid
+          let three ← emitConst 3
+          let byteOff ← emitBin .shl idxReg three
+          let elemPtr ← emitBin .add v byteOff
+          let child ← emitLoad .w64 elemPtr 24
+          let crc32 ← emitLoad .w32 child 0
+          let cExcl ← emitBin .eq crc32 one
+          let cWipeBid ← freshBlockId
+          let cDecBid ← freshBlockId
+          let cJoinBid ← freshBlockId
+          finishBlock (.br cExcl cWipeBid #[] cDecBid #[] true)
+          startBlock cWipeBid
+          for ci in [0 : childInfo.size] do
+            let cObj ← emitLoad .w64 child (Int32.ofInt (Int.ofNat (8 + 8 * ci)))
+            emitDec cObj true
+          let childPayload := 8 * (childInfo.size + childInfo.usize) + childInfo.ssize
+          if childPayload > 0 then
+            pushInstr (.memZero child childPayload 8)
+          pushInstr (.call none "lean_free_object" #[child])
+          finishBlock (.jmp cJoinBid #[])
+          startBlock cDecBid
+          emitDec child false
+          finishBlock (.jmp cJoinBid #[])
+          startBlock cJoinBid
+          let boxZero ← emitConst 1
+          pushInstr (.store .w64 elemPtr 24 boxZero)
+          let nextIdx ← emitBin .add idxReg one
+          finishBlock (.jmp hdrBid #[nextIdx])
+          startBlock afterBid
+          emitDec v false
+          finishBlock (.jmp doneBid #[])
+        | none =>
+          emitDec v false
+          finishBlock (.jmp doneBid #[])
+        startBlock sharedBid
+        emitDec v false
+        finishBlock (.jmp doneBid #[])
+        startBlock doneBid
   emitSecretStackWipe (fv : FVarId) (base : VReg) (totalBytes : Nat) : LowerM Unit := do
     pushInstr (.memZero base totalBytes)
     let st ← get
