@@ -111,6 +111,7 @@ private def wipeInfoMinBytes (w : SecretWipeInfoCompat) (alreadyReleasedObjs : B
         Nat.min acc (ctorWipePayloadBytes cw alreadyReleasedObjs)
     else
       0
+  | .container .. | .array .. => 0
 
 private def minOptNat : Option Nat → Option Nat → Option Nat
   | none, b => b

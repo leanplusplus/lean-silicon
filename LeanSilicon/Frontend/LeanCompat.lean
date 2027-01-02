@@ -159,6 +159,8 @@ inductive UnboxReturnShapeCompat where
   | boxedScalar (ty : UnboxScalarTyCompat)
   | scalarCtor (cidx : Nat) (numUsize : Nat) (ssize : Nat) (fields : Array ScalarFieldSlotCompat)
   | objCtor (cidx : Nat) (fields : Array UnboxReturnShapeCompat)
+  | mixedCtor (cidx : Nat) (objFields : Array UnboxReturnShapeCompat) (numUsize : Nat) (ssize : Nat)
+      (scalarFields : Array ScalarFieldSlotCompat)
   | optionShape (inner : UnboxReturnShapeCompat)
   deriving Inhabited, BEq, Hashable, Repr
 
@@ -169,6 +171,8 @@ partial def flatten : UnboxReturnShapeCompat → Array UnboxScalarTyCompat
   | .boxedScalar ty => #[ty]
   | .scalarCtor _ _ _ fields => fields.map (·.ty)
   | .objCtor _ fields => fields.foldl (init := #[]) fun acc f => acc ++ f.flatten
+  | .mixedCtor _ objFields _ _ sFields =>
+    objFields.foldl (init := #[]) (fun acc f => acc ++ f.flatten) ++ sFields.map (·.ty)
   | .optionShape inner => #[.uint8] ++ inner.flatten
 
 partial def leafCount : UnboxReturnShapeCompat → Nat
@@ -176,6 +180,8 @@ partial def leafCount : UnboxReturnShapeCompat → Nat
   | .boxedScalar _ => 1
   | .scalarCtor _ _ _ fields => fields.size
   | .objCtor _ fields => fields.foldl (init := 0) fun acc f => acc + f.leafCount
+  | .mixedCtor _ objFields _ _ sFields =>
+    objFields.foldl (init := 0) (fun acc f => acc + f.leafCount) + sFields.size
   | .optionShape inner => 1 + inner.leafCount
 
 end UnboxReturnShapeCompat
@@ -235,7 +241,25 @@ local elab "compat_is_unbox_scalars_enabled " opts:term:max : term => do
 
 local elab "compat_get_unbox_return_shape " env:term:max declName:term:max : term => do
   let curEnv ← getEnv
-  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? then
+  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape.mixedCtor then
+    Elab.Term.elabTerm
+      (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
+            | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
+            | .uint64 => .uint64 | .usize => .usize | .float => .float | .float32 => .float32
+          let rec convShape : Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape → UnboxReturnShapeCompat
+            | .unitVal => .unitVal
+            | .boxedScalar t => .boxedScalar (convTy t)
+            | .scalarCtor c u s fs =>
+              .scalarCtor c u s (fs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .objCtor c fs => .objCtor c (fs.map convShape)
+            | .mixedCtor c ofs u s sfs =>
+              .mixedCtor c (ofs.map convShape) u s (sfs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .optionShape inner => .optionShape (convShape inner)
+          (Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? $env $declName).map convShape))
+      none
+  else if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? then
     Elab.Term.elabTerm
       (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
             | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
@@ -255,7 +279,38 @@ local elab "compat_get_unbox_return_shape " env:term:max declName:term:max : ter
 
 local elab "compat_analyze_caller_unbox_calls " env:term:max decl:term:max : term => do
   let curEnv ← getEnv
-  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.analyzeCallerUnboxCalls then
+  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape.mixedCtor then
+    Elab.Term.elabTerm
+      (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
+            | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
+            | .uint64 => .uint64 | .usize => .usize | .float => .float | .float32 => .float32
+          let rec convShape : Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape → UnboxReturnShapeCompat
+            | .unitVal => .unitVal
+            | .boxedScalar t => .boxedScalar (convTy t)
+            | .scalarCtor c u s fs =>
+              .scalarCtor c u s (fs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .objCtor c fs => .objCtor c (fs.map convShape)
+            | .mixedCtor c ofs u s sfs =>
+              .mixedCtor c (ofs.map convShape) u s (sfs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .optionShape inner => .optionShape (convShape inner)
+          let convCall (uc : Lean.Compiler.LCNF.UnboxScalars.CallerUnboxCall) : CallerUnboxCallCompat :=
+            let subMap := uc.virtSubtreeMap.fold (init := ({} : Std.HashMap FVarId (UnboxReturnShapeCompat × Nat)))
+              fun acc fv (sh, bIdx) => acc.insert fv (convShape sh, bIdx)
+            { callLetId := uc.callLetId
+              calleeName := uc.calleeName
+              shape := convShape uc.shape
+              virtVars := uc.virtVars
+              leafReads := uc.leafReads
+              knownShared := uc.knownShared
+              knownErased := uc.knownErased
+              optionTagLeaves := uc.optionTagLeaves
+              virtSubtreeMap := subMap
+              ctorConsumers := uc.ctorConsumers }
+          (Lean.Compiler.LCNF.UnboxScalars.analyzeCallerUnboxCalls $env $decl).map convCall))
+      none
+  else if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.analyzeCallerUnboxCalls then
     Elab.Term.elabTerm
       (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
             | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
@@ -288,7 +343,58 @@ local elab "compat_analyze_caller_unbox_calls " env:term:max decl:term:max : ter
 
 local elab "compat_build_callee_unbox_plan " env:term:max decl:term:max : term => do
   let curEnv ← getEnv
-  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.buildCalleePlan then
+  if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape.mixedCtor then
+    Elab.Term.elabTerm
+      (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
+            | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
+            | .uint64 => .uint64 | .usize => .usize | .float => .float | .float32 => .float32
+          let rec convShape : Lean.Compiler.LCNF.UnboxScalars.UnboxReturnShape → UnboxReturnShapeCompat
+            | .unitVal => .unitVal
+            | .boxedScalar t => .boxedScalar (convTy t)
+            | .scalarCtor c u s fs =>
+              .scalarCtor c u s (fs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .objCtor c fs => .objCtor c (fs.map convShape)
+            | .mixedCtor c ofs u s sfs =>
+              .mixedCtor c (ofs.map convShape) u s (sfs.map fun f =>
+                { isUsize := f.isUsize, wordIdx := f.wordIdx, byteOffset := f.byteOffset, ty := convTy f.ty })
+            | .optionShape inner => .optionShape (convShape inner)
+          let convLeaf : Lean.Compiler.LCNF.UnboxScalars.UnboxLeafExpr → UnboxLeafExprCompat
+            | .fvar x => .fvar x
+            | .lit b t => .lit b (convTy t)
+            | .callLeaf cid idx => .callLeaf cid idx
+            | .unpackObj x sub => .unpackObj x (convShape sub)
+          let convRet : Lean.Compiler.LCNF.UnboxScalars.UnboxRetExpr → UnboxRetExprCompat
+            | .structVar x => .structVar x
+            | .leaves vs => .leaves (vs.map convLeaf)
+          let convCall (uc : Lean.Compiler.LCNF.UnboxScalars.CallerUnboxCall) : CallerUnboxCallCompat :=
+            let subMap := uc.virtSubtreeMap.fold (init := ({} : Std.HashMap FVarId (UnboxReturnShapeCompat × Nat)))
+              fun acc fv (sh, bIdx) => acc.insert fv (convShape sh, bIdx)
+            { callLetId := uc.callLetId
+              calleeName := uc.calleeName
+              shape := convShape uc.shape
+              virtVars := uc.virtVars
+              leafReads := uc.leafReads
+              knownShared := uc.knownShared
+              knownErased := uc.knownErased
+              optionTagLeaves := uc.optionTagLeaves
+              virtSubtreeMap := subMap
+              ctorConsumers := uc.ctorConsumers }
+          match Lean.Compiler.LCNF.UnboxScalars.getUnboxReturnShape? $env ($decl).name with
+          | none => (none : Option CalleeUnboxPlanCompat)
+          | some rawShape =>
+            (Lean.Compiler.LCNF.UnboxScalars.buildCalleePlan $env $decl rawShape).map fun p =>
+              let re := p.retExprs.fold (init := ({} : Std.HashMap FVarId UnboxRetExprCompat))
+                fun acc fv r => acc.insert fv (convRet r)
+              { shape := convShape p.shape
+                elidedLets := p.elidedLets
+                elidedScalarWrites := p.elidedScalarWrites
+                forwardedCalls := p.forwardedCalls
+                unboxedJpParams := p.unboxedJpParams
+                retExprs := re
+                callerCalls := p.callerCalls.map convCall }))
+      none
+  else if curEnv.contains `Lean.Compiler.LCNF.UnboxScalars.buildCalleePlan then
     Elab.Term.elabTerm
       (← `(let convTy : Lean.Compiler.LCNF.UnboxScalars.UnboxScalarTy → UnboxScalarTyCompat
             | .uint8 => .uint8 | .uint16 => .uint16 | .uint32 => .uint32
@@ -441,11 +547,29 @@ structure SecretCtorWipeCompat where
 inductive SecretWipeInfoCompat where
   | single (ctor : SecretCtorWipeCompat)
   | multi (typeName : Name) (hasScalar : Bool) (ctors : Array SecretCtorWipeCompat)
+  | container (hasScalar : Bool) (ctors : Array SecretCtorWipeCompat)
+  | array (elemTypeName : Name) (leafElemInfo? : Option CtorInfo)
 
 /-- Version-adaptive elaboration for `Lean.Compiler.LCNF.collectSecretWipeMap`. -/
 local elab "compat_collect_secret_wipe_map " decl:term:max code:term:max : term => do
   let curEnv ← getEnv
-  if curEnv.contains `Lean.Compiler.LCNF.collectSecretWipeMap then
+  if curEnv.contains `Lean.Compiler.LCNF.SecretWipeInfo.container then
+    Elab.Term.elabTerm
+      (← `(Lean.Compiler.LCNF.CompilerM.run (phase := .impure) do
+        let raw ← Lean.Compiler.LCNF.collectSecretWipeMap $decl $code
+        let convCtor (cw : Lean.Compiler.LCNF.SecretCtorWipe) : SecretCtorWipeCompat :=
+          { info := cw.info, secretChildren := cw.secretChildren }
+        let mut out : Std.HashMap FVarId SecretWipeInfoCompat := {}
+        for (fv, wi) in raw do
+          let wi' : SecretWipeInfoCompat := match wi with
+            | .single cw => .single (convCtor cw)
+            | .multi tn hs cs => .multi tn hs (cs.map convCtor)
+            | .container hs cs => .container hs (cs.map convCtor)
+            | .array en li => .array en li
+          out := out.insert fv wi'
+        return out))
+      none
+  else if curEnv.contains `Lean.Compiler.LCNF.collectSecretWipeMap then
     Elab.Term.elabTerm
       (← `(Lean.Compiler.LCNF.CompilerM.run (phase := .impure) do
         let raw ← Lean.Compiler.LCNF.collectSecretWipeMap $decl $code
